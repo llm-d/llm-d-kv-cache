@@ -109,6 +109,7 @@ def delete_batch(
     *,
     file_access_time_threshold_minutes: float = DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES,
     op_watch: OpWatch | None = None,
+    check_access_time: bool = True,
 ) -> tuple[int, int, list[str]]:
     """
     Delete a batch of files with os.unlink.
@@ -121,6 +122,15 @@ def delete_batch(
     Each stat and unlink is recorded on op_watch (if provided) so the main
     process can tell a call that never returns from an idle deleter, and each
     deleted file (in a dry run, each file it would delete) as progress.
+
+    ``check_access_time=False`` skips the cache-block access-age revalidation.
+    It is for callers whose eligibility rule is not that guard - temp-file
+    cleanup decides on modification age against its own, independent threshold,
+    so a temp file written 40 minutes ago is eligible under a 30-minute temp
+    threshold even where the cache-access threshold is 60 minutes. Those files
+    also have no reader whose atime would say anything. Everything else about
+    the batch - dry-run, stat'ing for size, error handling, folder queueing -
+    is unchanged.
 
     Returns: (files_deleted, bytes_freed, deleted_paths)
     """
@@ -140,7 +150,7 @@ def delete_batch(
             stat = watched(op_watch, path_str, os.stat)
         except OSError:
             continue
-        if is_recently_accessed(stat.st_atime, now, access_time_threshold_seconds):
+        if check_access_time and is_recently_accessed(stat.st_atime, now, access_time_threshold_seconds):
             hot_skipped += 1
             continue
         cold += 1
