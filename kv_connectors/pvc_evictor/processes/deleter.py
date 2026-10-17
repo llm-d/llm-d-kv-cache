@@ -89,6 +89,7 @@ def delete_batch(
     folder_queue: Any = None,
     *,
     file_access_time_threshold_minutes: float = DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES,
+    check_access_time: bool = True,
 ) -> tuple[int, int, list[str]]:
     """
     Delete a batch of files using xargs rm -f (batch deletion).
@@ -97,6 +98,15 @@ def delete_batch(
 
     On success, the parent directory of each deleted file is offered to
     folder_queue (if provided) so the folder cleaner can reap it once empty.
+
+    ``check_access_time=False`` skips the cache-block access-age revalidation.
+    It is for callers whose eligibility rule is not that guard - temp-file
+    cleanup decides on modification age against its own, independent threshold,
+    so a temp file written 40 minutes ago is eligible under a 30-minute temp
+    threshold even where the cache-access threshold is 60 minutes. Those files
+    also have no reader whose atime would say anything. Everything else about
+    the batch - dry-run, stat'ing for size, error handling, folder queueing -
+    is unchanged.
 
     Returns: (files_deleted, bytes_freed, deleted_paths)
     """
@@ -113,7 +123,7 @@ def delete_batch(
         try:
             file_path = Path(path_str)
             stat = file_path.stat()
-            if is_recently_accessed(stat.st_atime, now, access_time_threshold_seconds):
+            if check_access_time and is_recently_accessed(stat.st_atime, now, access_time_threshold_seconds):
                 hot_skipped += 1
                 continue
             valid_paths.append(path_str)
