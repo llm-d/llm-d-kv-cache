@@ -43,7 +43,7 @@ The first GPU worker's `Attach` creates the region with its `kv_bytes_per_chunk`
 
 - an `Attach` of another protocol version;
 - a scheduler's `Attach` before any GPU worker has attached;
-- an `Attach` when the region cannot be created, for example when the pool holds no chunk of `kv_bytes_per_chunk` bytes.
+- an `Attach` when the pool cannot be created: the pool holds no chunk of `kv_bytes_per_chunk` bytes, the cache policy fails to start, or the region's files cannot be created. Nothing is created, and the next worker's attach tries again.
 
 Every other `Attach` is answered with the region, whatever its `kv_bytes_per_chunk`.
 

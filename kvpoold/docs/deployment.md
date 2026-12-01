@@ -41,7 +41,7 @@ vllm serve <model> --kv-transfer-config '{
 | Key | Default | Meaning |
 |---|---|---|
 | `kvpoold_address` | required | The server's `--address`. |
-| `attach_timeout_ms` | 300000 | How long a process waits for its attach answer; the first attach waits while the server creates and pre-faults the pool. |
+| `attach_timeout_ms` | 300000 | How long a process waits for a server to connect, and again for its attach answer. It bounds both waiting for a server that is not running and waiting while the server creates and pre-faults the pool. |
 | `call_timeout_ms` | 1000 | How long the scheduler waits for one lookup or prepare reply. A server that does not answer in time is treated as gone for the rest of the engine's life. |
 
 Every engine on the node must run the same model, the same config and the same layout, with the same `--prefix-caching-hash-algo` and the same `PYTHONHASHSEED` (set in all of them, or in none). Nothing checks it; see the README's Limits.
