@@ -324,9 +324,9 @@ func TestGetPodScores_TruncatePromptTokens(t *testing.T) {
 // mmPromptTokens returns a 48-token prompt (three 16-token blocks) of
 // distinct tokens 0..47 for the multimodal truncation tests.
 func mmPromptTokens() []uint32 {
-	out := make([]uint32, 48)
-	for i := range out {
-		out[i] = uint32(i)
+	out := make([]uint32, 0, 48)
+	for i := range uint32(48) {
+		out = append(out, i)
 	}
 	return out
 }
