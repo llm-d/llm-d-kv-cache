@@ -35,14 +35,16 @@ import (
 // mockTokenProcessor implements kvblock.TokenProcessor for testing.
 // It records the tokens it receives so tests can assert on them.
 type mockTokenProcessor struct {
-	blockKeys      []kvblock.BlockHash
-	receivedTokens []uint32
+	blockKeys             []kvblock.BlockHash
+	receivedTokens        []uint32
+	receivedExtraFeatures []*kvblock.BlockExtraFeatures
 }
 
 func (m *mockTokenProcessor) TokensToKVBlockKeys(
-	_ kvblock.BlockHash, tokens []uint32, _ string, _ []*kvblock.BlockExtraFeatures,
+	_ kvblock.BlockHash, tokens []uint32, _ string, extraFeatures []*kvblock.BlockExtraFeatures,
 ) ([]kvblock.BlockHash, error) {
 	m.receivedTokens = tokens
+	m.receivedExtraFeatures = extraFeatures
 	return m.blockKeys, nil
 }
 
@@ -52,11 +54,12 @@ func (m *mockTokenProcessor) BlockSize() int {
 
 // mockTokenizersPool implements kvcache.TokenizersPool for testing.
 type mockTokenizersPool struct {
-	tokens []uint32
+	tokens   []uint32
+	features *tokenization.MultiModalFeatures
 }
 
 func (m *mockTokenizersPool) Tokenize(_ *types.RenderChatRequest, _ string) ([]uint32, *tokenization.MultiModalFeatures) {
-	return m.tokens, nil
+	return m.tokens, m.features
 }
 
 func (m *mockTokenizersPool) Run(_ context.Context) {}
@@ -316,6 +319,86 @@ func TestGetPodScores_TruncatePromptTokens(t *testing.T) {
 	assert.InDelta(t, 3.0, scores[testPodA], 0.0001)
 	assert.Equal(t, []uint32{300, 400, 500}, tp.receivedTokens,
 		"token processor should receive only the last 3 tokens after truncation")
+}
+
+// mmPromptTokens returns a 48-token prompt (three 16-token blocks) of
+// distinct tokens 0..47 for the multimodal truncation tests.
+func mmPromptTokens() []uint32 {
+	out := make([]uint32, 48)
+	for i := range out {
+		out[i] = uint32(i)
+	}
+	return out
+}
+
+func TestTruncatePromptTokens_ShiftsMultimodalPlaceholders(t *testing.T) {
+	// The mock processor uses 16-token blocks. The full prompt is 48 tokens
+	// (3 blocks) with an image filling tokens 32..48 (block 2) and another
+	// filling tokens 0..16 (block 0). Truncating to the last 32 tokens drops
+	// the first image and leaves the second one in block 1 of the truncated
+	// prompt, which is where the engine sees it.
+	features := &tokenization.MultiModalFeatures{
+		MMHashes: map[string][]string{"image": {"img-cut", "img-kept"}},
+		MMPlaceholders: map[string][]kvblock.PlaceholderRange{
+			"image": {{Offset: 0, Length: 16}, {Offset: 32, Length: 16}},
+		},
+	}
+	truncateLimit := 32
+	renderReq := &types.RenderChatRequest{TruncatePromptTokens: &truncateLimit}
+	want := []*kvblock.BlockExtraFeatures{
+		nil,
+		{MMHashes: []kvblock.MMHash{{Hash: "img-kept"}}},
+	}
+
+	t.Run("GetPodScores", func(t *testing.T) {
+		tp := &mockTokenProcessor{}
+		indexer := newTestIndexer(t, tp, &mockTokenizersPool{tokens: mmPromptTokens(), features: features})
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+
+		_, err := indexer.GetPodScores(ctx, renderReq, "", testModel, nil)
+		require.NoError(t, err)
+		assert.Equal(t, mmPromptTokens()[16:], tp.receivedTokens)
+		assert.Equal(t, want, tp.receivedExtraFeatures)
+	})
+
+	t.Run("ComputeBlockKeys", func(t *testing.T) {
+		tp := &mockTokenProcessor{}
+		indexer := newTestIndexer(t, tp, &mockTokenizersPool{tokens: mmPromptTokens(), features: features})
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+
+		_, err := indexer.ComputeBlockKeys(ctx, renderReq, "", testModel)
+		require.NoError(t, err)
+		assert.Equal(t, mmPromptTokens()[16:], tp.receivedTokens)
+		assert.Equal(t, want, tp.receivedExtraFeatures)
+	})
+
+	// The tokenizer's features must not be rewritten in place.
+	assert.Equal(t, []kvblock.PlaceholderRange{{Offset: 0, Length: 16}, {Offset: 32, Length: 16}},
+		features.MMPlaceholders["image"])
+	assert.Equal(t, []string{"img-cut", "img-kept"}, features.MMHashes["image"])
+}
+
+func TestTruncatePromptTokens_DropsMultimodalItemSplitByCut(t *testing.T) {
+	// An image at tokens 8..24 straddles the cut at token 16 when keeping the
+	// last 32 of 48 tokens. vLLM rejects such a request, so the item must not
+	// taint any block of the truncated prompt.
+	tp := &mockTokenProcessor{}
+	pool := &mockTokenizersPool{
+		tokens: mmPromptTokens(),
+		features: &tokenization.MultiModalFeatures{
+			MMHashes:       map[string][]string{"image": {"img-split"}},
+			MMPlaceholders: map[string][]kvblock.PlaceholderRange{"image": {{Offset: 8, Length: 16}}},
+		},
+	}
+	indexer := newTestIndexer(t, tp, pool)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+
+	truncateLimit := 32
+	_, err := indexer.GetPodScores(ctx, &types.RenderChatRequest{TruncatePromptTokens: &truncateLimit},
+		"", testModel, nil)
+	require.NoError(t, err)
+	assert.Equal(t, mmPromptTokens()[16:], tp.receivedTokens)
+	assert.Nil(t, tp.receivedExtraFeatures)
 }
 
 func TestGetPodScores_TruncateNoOp(t *testing.T) {
