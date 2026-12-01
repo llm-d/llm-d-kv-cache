@@ -42,15 +42,12 @@ REGION_FILE_NAME = "kvpoold.mmap"
 _FILE_MODE = 0o660
 
 
-def create_region(region_dir: str, pool_bytes: int, kv_bytes_per_chunk: int) -> ShmFileRegion:
+def create_region(region_dir: str, num_chunks: int, kv_bytes_per_chunk: int) -> ShmFileRegion:
     """Create and pre-fault the region's files; return their descriptor.
 
     SharedOffloadRegion closes its file descriptor only in ``cleanup()``, so
     this closes it; dropping the region object on return unmaps the files.
     """
-    num_chunks = pool_bytes // kv_bytes_per_chunk
-    if num_chunks < 1:
-        raise ValueError(f"pool of {pool_bytes} bytes holds no chunk of {kv_bytes_per_chunk} bytes")
     region = SharedOffloadRegion(
         engine_id="",  # unused with mmap_path
         num_chunks=num_chunks,

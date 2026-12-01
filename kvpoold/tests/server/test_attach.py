@@ -20,6 +20,7 @@ import os
 import stat
 
 from kvpoold.api.v1 import AttachOk, Lookup, Refused, ShmFileRegion, UnknownClient
+from kvpoold.server.region import REGION_FILE_NAME
 
 from .conftest import POOL_CHUNKS
 from .fake_engine import KV_BYTES_PER_CHUNK, key
@@ -52,6 +53,25 @@ def test_a_pool_that_holds_no_chunk_is_refused(engine_process):
     assert isinstance(reply, Refused)
     # The pool does not exist, so a scheduler is refused too.
     assert isinstance(engine_process().attach("engine-a", rank=None), Refused)
+
+
+def test_a_chunk_size_of_zero_is_refused(engine_process):
+    assert isinstance(engine_process().attach("engine-a", rank=0, kv_bytes_per_chunk=0), Refused)
+
+
+def test_a_cache_policy_that_cannot_start_refuses_the_attach_and_creates_nothing(engine_process, tmp_path, monkeypatch):
+    def broken_pool(*args, **kwargs):
+        raise RuntimeError("the cache policy cannot start")
+
+    monkeypatch.setattr("kvpoold.server.app.Pool", broken_pool)
+    reply = engine_process().attach("engine-a", rank=0)
+    assert isinstance(reply, Refused)
+    assert "the cache policy cannot start" in reply.reason
+    assert not [name for name in os.listdir(tmp_path) if name.startswith(REGION_FILE_NAME)]
+
+    # The server goes on serving, and the next first attach creates the pool.
+    monkeypatch.undo()
+    assert isinstance(engine_process().attach("engine-a", rank=0), AttachOk)
 
 
 def test_the_region_stays_allocated_with_no_mapping_or_fd_held_by_the_tier(engine_process):

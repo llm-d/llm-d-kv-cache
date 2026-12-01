@@ -236,21 +236,29 @@ class KVPooldServer:
         return AttachOk(call_id=msg.call_id, region=self.region)
 
     def _check_layout(self, msg: Attach) -> str | None:
-        """Fix the pool's layout on the first attach, by creating the region;
-        return why that failed, or None."""
+        """Fix the pool's layout on the first attach, by creating the pool and its
+        region; return why that failed, or None. A failed attach creates nothing,
+        so the next first attach tries again."""
         if self.region is not None:
             return None
         try:
-            region = create_region(self.config.region_dir, self.config.pool_bytes, msg.kv_bytes_per_chunk)
+            num_chunks = self.config.pool_bytes // msg.kv_bytes_per_chunk
+            if num_chunks < 1:
+                raise ValueError(
+                    f"a pool of {self.config.pool_bytes} bytes holds no chunk of {msg.kv_bytes_per_chunk} bytes"
+                )
+            # The records first: a cache policy that cannot start costs no pre-fault.
+            pool = Pool(
+                num_chunks,
+                self.config.cache_policy,
+                cache_policy_module_path=self.config.cache_policy_module_path,
+            )
+            region = create_region(self.config.region_dir, num_chunks, msg.kv_bytes_per_chunk)
         except Exception as e:
-            logger.exception("Could not create the region")
-            return f"the region could not be created: {e}"
-        self.region = region
-        self.pool = Pool(
-            region.num_chunks,
-            self.config.cache_policy,
-            cache_policy_module_path=self.config.cache_policy_module_path,
-        )
+            logger.exception("Could not create the pool")
+            return f"the pool could not be created: {e}"
+        # Set together: the server has a pool exactly when it has a region.
+        self.region, self.pool = region, pool
         logger.info(
             "Created the region: %d chunks of %d bytes in %d files",
             region.num_chunks,

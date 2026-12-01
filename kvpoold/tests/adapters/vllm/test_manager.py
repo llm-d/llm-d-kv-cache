@@ -16,12 +16,14 @@
 
 import time
 
-from vllm.v1.kv_offload.base import LookupResult, ReqContext, ScheduleEndContext
+from vllm.v1.kv_offload.base import LookupResult, OffloadingManager, ReqContext, ScheduleEndContext
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from kvpoold.adapters.vllm.manager import PoolOffloadingManager
+from kvpoold.adapters.vllm.spec import PoolOffloadingSpec
 
 from ...server.fake_engine import key
-from .conftest import POOL_CHUNKS, barrier, kv_caches
+from .conftest import KV_BYTES_PER_BLOCK, POOL_CHUNKS, barrier, kv_caches
 
 STEP_END = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
 
@@ -94,6 +96,40 @@ def test_the_manager_publishes_no_kv_events(engine):
     manager = engine()
     store(manager, [0])
     assert list(manager.take_events()) == []
+
+
+def test_a_pool_hit_is_a_host_hit(engine):
+    manager = engine()
+    store(manager, [0])
+    request = ReqContext(req_id="load")
+    assert manager.lookup(key(0), request) is LookupResult.HIT
+    assert manager.get_load_source(key(0), request) is CacheHitSource.HOST
+
+
+# --- Config info -------------------------------------------------------------------
+
+
+def test_the_config_info_labels_are_the_pools_values(engine):
+    manager = engine()
+    spec = manager._spec
+
+    [info] = manager.config_info()
+
+    assert set(info) == set(PoolOffloadingSpec.config_info_keys(spec.extra_config))
+    assert info["cpu_num_chunks"] == POOL_CHUNKS
+    assert info["cpu_blocks_per_chunk"] == 1
+    assert info["cpu_kv_cache_size_bytes"] == POOL_CHUNKS * KV_BYTES_PER_BLOCK
+    # max_model_len 512 at 16 tokens per block and one block per chunk: 32 chunks
+    # for a full request, so each pool chunk holds 16 tokens.
+    assert info["cpu_kv_cache_size_tokens"] == POOL_CHUNKS * 16
+
+
+def test_an_unattached_manager_reports_what_vllms_base_manager_reports(make_spec):
+    manager = make_spec().get_manager()  # No worker attached first, so the server refuses it.
+    try:
+        assert manager.config_info() == OffloadingManager.config_info(manager)
+    finally:
+        manager.shutdown()
 
 
 # --- Releasing the hits of a step --------------------------------------------------

@@ -23,10 +23,11 @@ are the client's (see ``kvpoold.client.client``).
 The pool publishes no KV events (For this phase), so ``take_events`` yields none.
 """
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.v1.kv_offload.base import (
+    ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
     OffloadingEvent,
@@ -37,7 +38,8 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
 )
-from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingInfo
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
     from kvpoold.adapters.vllm.spec import PoolOffloadingSpec
@@ -49,12 +51,17 @@ class PoolOffloadingManager(OffloadingManager):
     def __init__(self, spec: "PoolOffloadingSpec") -> None:
         self._spec = spec
         self.client = spec.make_client()
-        self.client.attach(rank=None)
+        self._region = self.client.attach(rank=None)
+        """The pool's region, or None when the server did not attach this engine."""
 
     # --- Loads ------------------------------------------------------------------
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         return _LOOKUP_RESULTS[self.client.lookup(req_context.req_id, key)]
+
+    def get_load_source(self, key: OffloadKey, req_context: ReqContext) -> CacheHitSource:
+        # The pool is host shared memory.
+        return CacheHitSource.HOST
 
     def prepare_load(self, keys: Collection[OffloadKey], req_context: ReqContext) -> LoadStoreSpec:
         # vLLM cannot fail a load here, so the client raises when the server does
@@ -110,6 +117,15 @@ class PoolOffloadingManager(OffloadingManager):
         # copy is still running when the client's Leave releases the engine's
         # pins and in-flight stores.
         self.client.close()
+
+    def config_info(self) -> Sequence[ConfigInfoMapping]:
+        """The labels of vLLM's CPU tier, filled with the pool's chunk count and chunk size."""
+        if self._region is None:
+            return super().config_info()
+        info = CPUOffloadingInfo.from_config(
+            self._spec.config, self._region.num_chunks, self._region.kv_bytes_per_chunk
+        )
+        return [info.as_config_info()]
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         # The pool publishes no KV events, so the connector's tracker has none to
