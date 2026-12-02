@@ -119,6 +119,11 @@ class SecondaryTierManager(ABC):
         self.offloading_spec = offloading_spec
         self.primary_kv_view = primary_kv_view
         self.tier_type = tier_type
+        self.block_size_bytes = (
+            primary_kv_view.strides[0]
+            if primary_kv_view.ndim >= 2
+            else primary_kv_view.nbytes
+        )
 
     @abstractmethod
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext: ...
@@ -267,7 +272,8 @@ def primary_kv_buf() -> bytearray:
 
 @pytest.fixture
 def primary_kv_view(primary_kv_buf) -> memoryview:
-    return memoryview(primary_kv_buf)
+    """2-D (num_chunks, row_stride_bytes) view matching create_kv_memoryview."""
+    return memoryview(primary_kv_buf).cast("B", shape=(4, 1024))
 
 
 @pytest.fixture

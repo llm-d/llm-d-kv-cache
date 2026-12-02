@@ -80,9 +80,10 @@ class PDNixlTransport:
         """Register the primary tier CPU buffer with NIXL."""
         if self._local_desc is not None:
             return
-        desc_list = [(buf, len(buf), 0)]
+        nbytes = buf.nbytes if isinstance(buf, memoryview) else len(buf)
+        desc_list = [(buf, nbytes, 0)]
         self._local_desc = self._agent.register_memory(desc_list, "DRAM")
-        logger.info("Registered local memory: %d bytes", len(buf))
+        logger.info("Registered local memory: %d bytes", nbytes)
 
     def connect_to_peer(self, peer_id: str) -> None:
         """Establish a NIXL connection to a remote peer.

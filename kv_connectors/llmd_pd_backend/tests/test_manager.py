@@ -45,17 +45,20 @@ def _make_manager(mock_nixl_agent, primary_kv_view, mock_offloading_spec):
 def _make_job(
     job_id: int,
     keys: list | None = None,
+    chunk_ids: np.ndarray | None = None,
     is_promotion: bool = True,
     req_context: ReqContext | None = None,
 ) -> TransferJob:
     if keys is None:
         keys = [make_offload_key(b"test", 0)]
+    if chunk_ids is None:
+        chunk_ids = np.array([0])
     if req_context is None:
         req_context = ReqContext(req_id="test")
     return TransferJob(
         job_id=job_id,
         keys=keys,
-        chunk_ids=np.array([0]),
+        chunk_ids=chunk_ids,
         is_promotion=is_promotion,
         req_context=req_context,
     )
@@ -121,16 +124,109 @@ class TestSubmitLoad:
     ):
         mgr = _make_manager(mock_nixl_agent, primary_kv_view, mock_offloading_spec)
         job = _make_job(10, is_promotion=True, req_context=pd_req_context)
-        mgr.submit_load(job)
+        with patch.object(
+            mgr._transport, "submit_transfer", return_value=True
+        ) as mock_submit:
+            mgr.submit_load(job)
+
+        mock_submit.assert_called_once_with(
+            job_id=10,
+            peer_id="127.0.0.1:5710",
+            local_offset=0,
+            remote_offset=0,
+            size=1024,
+            op="READ",
+        )
         assert mgr.has_pending_work()
 
-    def test_load_without_peer_warns(
+    def test_load_uses_block_size_bytes_for_2d_view(
+        self, mock_nixl_agent, mock_offloading_spec, pd_req_context
+    ):
+        num_chunks = 10
+        block_size = 2048
+        buf = bytearray(num_chunks * block_size)
+        view_2d = memoryview(buf).cast("B", shape=(num_chunks, block_size))
+        mgr = _make_manager(mock_nixl_agent, view_2d, mock_offloading_spec)
+
+        # Registered full byte size, not len(view_2d) == num_chunks
+        mock_nixl_agent.register_memory.assert_called_once_with(
+            [(view_2d, num_chunks * block_size, 0)], "DRAM"
+        )
+
+        job = _make_job(
+            11,
+            chunk_ids=np.array([5]),
+            is_promotion=True,
+            req_context=pd_req_context,
+        )
+        with patch.object(
+            mgr._transport, "submit_transfer", return_value=True
+        ) as mock_submit:
+            mgr.submit_load(job)
+
+        expected_offset = 5 * block_size
+        mock_submit.assert_called_once_with(
+            job_id=11,
+            peer_id="127.0.0.1:5710",
+            local_offset=expected_offset,
+            remote_offset=expected_offset,
+            size=block_size,
+            op="READ",
+        )
+
+    def test_load_without_peer_fails_immediately(
         self, mock_nixl_agent, primary_kv_view, mock_offloading_spec, req_context
     ):
         mgr = _make_manager(mock_nixl_agent, primary_kv_view, mock_offloading_spec)
         job = _make_job(10, is_promotion=True, req_context=req_context)
         mgr.submit_load(job)
+
         assert mgr.has_pending_work()
+        results = list(mgr.get_finished_jobs())
+        assert len(results) == 1
+        assert results[0].job_id == 10
+        assert results[0].success is False
+        assert not mgr.has_pending_work()
+
+        # drain_jobs must not spin on a no-peer load
+        mgr.submit_load(_make_job(11, is_promotion=True, req_context=req_context))
+        with patch("llmd_pd_backend.manager.time.sleep") as mock_sleep:
+            mgr.drain_jobs()
+        mock_sleep.assert_not_called()
+        assert not mgr.has_pending_work()
+
+    def test_load_with_empty_chunks_fails_immediately(
+        self, mock_nixl_agent, primary_kv_view, mock_offloading_spec, pd_req_context
+    ):
+        mgr = _make_manager(mock_nixl_agent, primary_kv_view, mock_offloading_spec)
+        job = _make_job(
+            12,
+            keys=[],
+            chunk_ids=np.array([], dtype=int),
+            is_promotion=True,
+            req_context=pd_req_context,
+        )
+        mgr.submit_load(job)
+
+        results = list(mgr.get_finished_jobs())
+        assert len(results) == 1
+        assert results[0].job_id == 12
+        assert results[0].success is False
+        assert not mgr.has_pending_work()
+
+    def test_load_when_all_chunk_transfers_fail_fails_immediately(
+        self, mock_nixl_agent, primary_kv_view, mock_offloading_spec, pd_req_context
+    ):
+        mgr = _make_manager(mock_nixl_agent, primary_kv_view, mock_offloading_spec)
+        job = _make_job(13, is_promotion=True, req_context=pd_req_context)
+        with patch.object(mgr._transport, "submit_transfer", return_value=False):
+            mgr.submit_load(job)
+
+        results = list(mgr.get_finished_jobs())
+        assert len(results) == 1
+        assert results[0].job_id == 13
+        assert results[0].success is False
+        assert not mgr.has_pending_work()
 
 
 class TestGetFinishedJobs:
@@ -265,8 +361,10 @@ class TestShutdown:
             req_context=req_context,
         )
         mgr.submit_store(store_job)
+        mgr.submit_load(_make_job(1, is_promotion=True, req_context=req_context))
         mgr.shutdown()
 
         assert not mgr.has_pending_work()
+        assert list(mgr.get_finished_jobs()) == []
         for key in sample_keys:
             assert mgr.lookup(key, req_context) == LookupResult.MISS

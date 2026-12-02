@@ -91,6 +91,8 @@ class PDSecondaryTierManager(SecondaryTierManager):
 
         # Maps job_id -> TransferJob metadata for inflight transfers
         self._pending_jobs: dict[int, TransferJob] = {}
+        # Pre-completed results (e.g. failed loads before transport submission)
+        self._finished_jobs: list[JobResult] = []
         self._next_job_id = 0
 
     def _alloc_job_id(self) -> int:
@@ -141,13 +143,14 @@ class PDSecondaryTierManager(SecondaryTierManager):
             logger.warning(
                 "submit_load: no peer for job %d, failing immediately", job.job_id
             )
-            self._pending_jobs[job.job_id] = job
+            self._finished_jobs.append(JobResult(job_id=job.job_id, success=False))
             return
 
         # Each chunk_id maps to an offset in the primary_kv_view.
         # The tiering manager provides chunk_ids as indices.
+        block_size = self.block_size_bytes
+        submitted = False
         for chunk_id in job.chunk_ids:
-            block_size = self._get_block_size()
             local_offset = int(chunk_id) * block_size
             remote_offset = local_offset
 
@@ -159,17 +162,26 @@ class PDSecondaryTierManager(SecondaryTierManager):
                 size=block_size,
                 op="READ",
             )
-            if not success:
+            if success:
+                submitted = True
+            else:
                 logger.error(
                     "submit_load: transfer failed for job %d chunk %d",
                     job.job_id,
                     chunk_id,
                 )
 
+        if not submitted:
+            self._finished_jobs.append(JobResult(job_id=job.job_id, success=False))
+            return
+
         self._pending_jobs[job.job_id] = job
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         results: list[JobResult] = []
+        if self._finished_jobs:
+            results.extend(self._finished_jobs)
+            self._finished_jobs.clear()
 
         # Poll NIXL transport for completed transfers
         transport_results = self._transport.poll_transfers()
@@ -198,13 +210,17 @@ class PDSecondaryTierManager(SecondaryTierManager):
 
     def drain_jobs(self) -> None:
         """Block until all in-flight transfers complete."""
-        while self._pending_jobs or self._transport.has_inflight:
+        while self.has_pending_work():
             finished = list(self.get_finished_jobs())
-            if not finished and (self._pending_jobs or self._transport.has_inflight):
+            if not finished and self.has_pending_work():
                 time.sleep(_DRAIN_POLL_S)
 
     def has_pending_work(self) -> bool:
-        return bool(self._pending_jobs) or self._transport.has_inflight
+        return (
+            bool(self._pending_jobs)
+            or bool(self._finished_jobs)
+            or self._transport.has_inflight
+        )
 
     def serve_external_requests(self, parent: ParentManager) -> None:
         pass
@@ -218,6 +234,7 @@ class PDSecondaryTierManager(SecondaryTierManager):
         self._transport.shutdown()
         self._stored_keys.clear()
         self._pending_jobs.clear()
+        self._finished_jobs.clear()
         logger.info("PDSecondaryTierManager shutdown complete")
 
     # ------------------------------------------------------------------
@@ -237,12 +254,3 @@ class PDSecondaryTierManager(SecondaryTierManager):
         if host and port:
             return f"{host}:{port}"
         return None
-
-    def _get_block_size(self) -> int:
-        """Derive the per-block byte size from the primary KV view.
-
-        Falls back to the full view size if no block structure is
-        available — the tiering manager always passes correctly-sized
-        chunk_ids.
-        """
-        return len(self._primary_kv_view)
