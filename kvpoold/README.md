@@ -34,10 +34,10 @@ The engine sets no pool size and no region location; both come from the server. 
 
 ## Docs
 
-- [docs/architecture.md](docs/architecture.md): the pool and its region, pins and writes, detached engines, start and stop.
+- [docs/architecture.md](docs/architecture.md): the pool and its region, pins and writes, engines without the pool, start and stop, logging.
 - [docs/api.md](docs/api.md): the messages between engines and the server, and the messages of one engine step.
-- [docs/deployment.md](docs/deployment.md): running `kvpoold`, and configuring an engine.
-- [docs/upstream-versions.md](docs/upstream-versions.md): the vLLM that kvpoold needs.
+- [docs/deployment.md](docs/deployment.md): running `kvpoold` as a DaemonSet, its flags, and configuring an engine.
+- [docs/upstream-versions.md](docs/upstream-versions.md): the vLLM that kvpoold is tested with, and what it uses from it.
 
 ## Layout
 
@@ -65,4 +65,4 @@ pip install -e ".[dev]"
 make test lint
 ```
 
-The package imports vLLM internals that only recent vLLM has (see [docs/upstream-versions.md](docs/upstream-versions.md)), so run the tests against such a vLLM.
+The package imports vLLM internals, so run the tests against the vLLM it is tested with (see [docs/upstream-versions.md](docs/upstream-versions.md)).
