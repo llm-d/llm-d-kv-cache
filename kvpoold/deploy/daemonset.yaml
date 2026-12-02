@@ -1,0 +1,83 @@
+# The pool server, once per node, for the vLLM engines on that node. The
+# engines reach it through the socket in the host's /dev/shm and map the
+# region's files from the same directory, so every engine pod mounts the same
+# hostPath at the same /host-shm path and runs the same vLLM. The full
+# contract, including the OpenShift SCC, is in docs/deployment.md.
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kvpoold
+  labels:
+    app.kubernetes.io/name: kvpoold
+    app.kubernetes.io/component: pool-server
+spec:
+  # A new server starts a new, empty pool, and the node's running engines
+  # serve without it, so a server is replaced only together with its engines:
+  # never roll it out automatically.
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kvpoold
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kvpoold
+        app.kubernetes.io/component: pool-server
+    spec:
+      # The server talks to engines over the socket, not the network, and
+      # needs no Kubernetes API access.
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        # OpenShift: the SCC must allow hostPath volumes, and every engine pod
+        # on the node must set the same seLinuxOptions.level, so its
+        # containers can open the files this server creates.
+        # seLinuxOptions:
+        #   level: s0:c26,c5
+      # Run only on the nodes that run engines: an engine reaches the server
+      # of its own node only, through the /dev/shm they share.
+      # nodeSelector:
+      #   node.llm-d/kvpoold: "true"
+      containers:
+        - name: kvpoold
+          # docker build -f kvpoold/Dockerfile -t ghcr.io/llm-d/kvpoold:dev kvpoold/
+          image: ghcr.io/llm-d/kvpoold:dev
+          imagePullPolicy: Always
+          args:
+            - --pool-bytes
+            - "68719476736" # 64 GiB; the node's /dev/shm must have room for it
+            - --address
+            - ipc:///host-shm/kvpoold.sock # each engine's kvpoold_address
+            - --region-dir
+            - /host-shm
+          resources:
+            # The pool's pages are pre-faulted into this pod at the first
+            # worker's attach and charged to it, so its memory is the pool
+            # plus the process itself.
+            requests:
+              cpu: 100m
+              memory: 68Gi
+            limits:
+              cpu: "1"
+              memory: 72Gi
+          securityContext:
+            # Group 0 is what the engines share: the region's 0660 files and
+            # the socket are open to a pod of the group whatever uid it runs
+            # as, which is how OpenShift runs pods. The uid comes from the
+            # image (65532).
+            runAsGroup: 0
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: host-shm
+              mountPath: /host-shm
+      volumes:
+        - name: host-shm
+          hostPath:
+            path: /dev/shm
+            type: Directory
