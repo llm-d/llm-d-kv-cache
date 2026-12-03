@@ -21,10 +21,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # kvpoold needs vLLM main at or after merge commit b93d6e4c17
-  # (vllm-project/vllm#67258), which no release has. vLLM publishes a wheel
-  # for every main commit at https://wheels.vllm.ai/<commit>; this is that
-  # merge commit.
+  # The vLLM commit kvpoold is tested with (docs/upstream-versions.md):
+  # vllm-project/vllm#67258's merge commit, which no release has. vLLM
+  # publishes a wheel for every main commit at https://wheels.vllm.ai/<commit>.
   VLLM_COMMIT: b93d6e4c177b74ebb122682ccbf5fba97f44cf02
 
 jobs:

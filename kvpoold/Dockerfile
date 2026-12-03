@@ -18,16 +18,23 @@
 #   docker build -f kvpoold/Dockerfile -t ghcr.io/llm-d/kvpoold:dev kvpoold/
 #
 # The server owns the pool's records and creates the region's files; it never
-# copies KV data and never touches the GPU, so this image needs no CUDA and no
-# GPU runtime. The engines' image is the one that needs both.
+# copies KV data and never touches the GPU, so torch is the CPU build here and
+# no GPU runtime is needed. The engines' image is the one that needs both.
+#
+# vLLM's own dependencies still pull in about 3 GB of GPU-only packages
+# (triton, flashinfer, cutlass, the nvidia-* wheels), which this server never
+# imports. Installing vLLM with --no-deps and adding back only what the server
+# uses would drop them, at the cost of resolving those dependencies by hand on
+# every vLLM bump, so this image carries them.
 
 # The vLLM a build is pinned to (docs/upstream-versions.md). Server and engines
 # on a node must run the same vLLM, so pin the engines' image to this commit too.
 # No release has it, so it comes from that commit's wheel index.
 ARG VLLM_COMMIT=b93d6e4c177b74ebb122682ccbf5fba97f44cf02
 
-# The server only imports vLLM's CPU offloading code, so torch is CPU-only here:
-# it is a small fraction of a CUDA torch and there is no GPU to load it on.
+# The server only imports vLLM's CPU offloading code, so torch is CPU-only
+# here: a CUDA torch would add its own GPU libraries for a process that never
+# loads a kernel on them.
 ARG TORCH_BACKEND=cpu
 
 ARG PYTHON_VERSION=3.12
@@ -53,9 +60,8 @@ RUN curl -LsSf https://astral.sh/uv/${UV_VERSION}/install.sh | sh && \
     ln -s /root/.local/bin/uv /usr/local/bin/uv
 
 # vLLM first: it is the largest layer and changes only when the commit does.
-# --torch-backend picks the CPU torch build, which the server's CUDA-free
-# imports (CPUOffloadingManager, SharedOffloadRegion, make_zmq_socket) are
-# happy with.
+# --torch-backend picks the CPU torch build; the rest of vLLM's dependency tree
+# is resolved as usual, GPU-only packages included (see the note at the top).
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system --torch-backend="${TORCH_BACKEND}" vllm \
         --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}"
@@ -87,11 +93,15 @@ FROM python:${PYTHON_VERSION}-slim
 
 ARG PYTHON_VERSION
 
-# Everything installed into the builder's site-packages and bin: vLLM, torch,
-# the console script, and uv, which the entrypoint does not need but which
-# keeps one COPY for all of /usr/local/bin.
+# Everything installed into the builder's site-packages and bin.
 COPY --from=builder /usr/local/lib/python${PYTHON_VERSION}/site-packages /usr/local/lib/python${PYTHON_VERSION}/site-packages
 COPY --from=builder /usr/local/bin/ /usr/local/bin/
+
+# The builder's /usr/local/bin/uv is a symlink into /root/.local, which is not
+# copied into this stage: without this it stays behind as a dangling link that
+# fails with "Permission denied". Only the builder runs uv, so the build tools
+# it stands in for are removed rather than resolved.
+RUN rm -f /usr/local/bin/uv /usr/local/bin/uvx
 
 # Reports reach the container log as they are written.
 ENV PYTHONUNBUFFERED=1
