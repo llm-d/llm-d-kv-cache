@@ -16,10 +16,16 @@ This Helm chart deploys the PVC Evictor, a multi-process Kubernetes deployment t
 By default, the chart uses:
 
 ```text
-ghcr.io/llm-d/llm-d-pvc-evictor:latest
+ghcr.io/llm-d/llm-d-pvc-evictor:main
 ```
 
-For reproducible llm-d v0.x deployments, pin `image.tag` to `llm-d-v0.x`.
+The `main` tag tracks the most recent image built from main; `latest` tracks
+the most recent stable release. For reproducible deployments, pin `image.tag`
+to a published `sha-<short sha>` commit tag or a published release version
+such as `0.1.0`.
+
+The default `image.pullPolicy: Always` resolves the floating tag when a pod
+starts. Publishing a new image does not restart existing pods.
 
 ```bash
 # Install with required values
@@ -79,7 +85,7 @@ To pin a specific image tag, override the image fields:
 helm install pvc-evictor ./helm \
   --set pvc.name=my-kv-cache-pvc \
   --set image.repository=ghcr.io/llm-d/llm-d-pvc-evictor \
-  --set image.tag=llm-d-v0.8
+  --set image.tag=sha-3a6b038
 ```
 
 ## Configuration
@@ -112,8 +118,8 @@ kubectl get pod <pod-name> -n <namespace> -o jsonpath='{.spec.containers[0].secu
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `image.repository` | Container image repository | `ghcr.io/llm-d/llm-d-pvc-evictor` |
-| `image.tag` | Container image tag | `latest` |
-| `image.pullPolicy` | Image pull policy | `IfNotPresent` |
+| `image.tag` | Container image tag | `main` |
+| `image.pullPolicy` | Image pull policy | `Always` |
 
 #### PVC Configuration
 

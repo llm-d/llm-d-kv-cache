@@ -1,8 +1,9 @@
 name: CI - PVC Evictor Image (Main)
 
 # Merged PR builds: pushed to ghcr.io with cosign signing on every merge to
-# main that touches the pvc-evictor code. Tag: sha-<short sha of the merged
-# commit> so every merged commit has a corresponding image.
+# main that touches the pvc-evictor code. Tags: sha-<short sha of the merged
+# commit> so every merged commit has a corresponding image, and the floating
+# `main` tag always pointing at the most recent merged code.
 
 on:
   push:
@@ -62,6 +63,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=pvc-evictor-main,ignore-error=true
           tags: |
             ${{ env.PRODUCTION_REGISTRY }}/${{ github.repository_owner }}/llm-d-pvc-evictor:sha-${{ steps.tag.outputs.short_sha }}
+            ${{ env.PRODUCTION_REGISTRY }}/${{ github.repository_owner }}/llm-d-pvc-evictor:main
 
       - name: Run Trivy scan
         uses: ./.github/actions/trivy-scan

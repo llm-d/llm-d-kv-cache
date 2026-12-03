@@ -1,5 +1,5 @@
 IMAGE_REPOSITORY ?= ghcr.io/llm-d/llm-d-pvc-evictor
-IMAGE_TAG ?= latest
+IMAGE_TAG ?= main
 
 PYTHON_EXE := $(shell command -v python3.12 || command -v python3)
 VENV_DIR := .venv
