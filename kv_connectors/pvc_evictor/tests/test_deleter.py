@@ -391,6 +391,67 @@ def test_mixed_batch_only_reports_cold_files_to_events_and_folder_cleaner(tmp_pa
     assert "Skipped 1 recently accessed candidates in deletion batch" in caplog.text
 
 
+def test_partial_rm_failure_reports_the_files_it_removed(tmp_path, monkeypatch):
+    now = 2_000_000_000.0
+    monkeypatch.setattr(_deleter.time, "time", lambda: now)
+    cache = tmp_path / "models"
+    _write_config(cache, "model_aaaaaaaaaaaa", "model")
+    directory = cache / "model_aaaaaaaaaaaa_r0" / "abc" / "de_g0"
+    directory.mkdir(parents=True)
+    removable = directory / "0000000000000001.bin"
+    removable.write_bytes(b"cache")
+    # rm without -r cannot remove a directory, so xargs exits non-zero for
+    # the batch while rm still removes the other file.
+    stuck = directory / "0000000000000002.bin"
+    stuck.mkdir()
+    for path in (removable, stuck):
+        os.utime(path, (now - 7200, now - 7200))
+    publisher, results = RecordingPublisher(), FakeQueue()
+    folders = types.SimpleNamespace(items=[])
+    folders.put_nowait = folders.items.append
+
+    deleted, freed, _ = delete_file_batch(
+        [str(removable), str(stuck)],
+        False,
+        logging.getLogger("test"),
+        "P1",
+        0,
+        0,
+        None,
+        results,
+        folder_queue=folders,
+        event_publisher=publisher,
+        cache_path=str(cache),
+    )
+
+    assert not removable.exists() and stuck.exists()
+    assert (deleted, freed) == (1, 5)
+    assert publisher.calls == [("model", [1])]
+    assert folders.items == [str(directory)]
+    assert results.items == [("progress", 1, 5)]
+
+
+def test_rm_timeout_reports_the_files_removed_before_it(tmp_path, monkeypatch):
+    now = 2_000_000_000.0
+    monkeypatch.setattr(_deleter.time, "time", lambda: now)
+    removed = tmp_path / "0000000000000001.bin"
+    kept = tmp_path / "0000000000000002.bin"
+    for path in (removed, kept):
+        path.write_bytes(b"cache")
+        os.utime(path, (now - 7200, now - 7200))
+
+    def slow_rm(args, **kwargs):
+        removed.unlink()
+        raise _deleter.subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+
+    monkeypatch.setattr(_deleter.subprocess, "run", slow_rm)
+
+    result = _deleter.delete_batch([str(removed), str(kept)], False, logging.getLogger("test"))
+
+    assert result == (1, 5, [str(removed)])
+    assert kept.exists()
+
+
 @pytest.mark.parametrize("flush", ["full", "partial", "shutdown"])
 def test_deleter_process_passes_custom_threshold_on_every_flush(tmp_path, monkeypatch, flush):
     now = 2_000_000_000.0
