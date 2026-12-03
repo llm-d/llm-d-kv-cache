@@ -8,13 +8,18 @@ The PVC Evictor is a multi-process Kubernetes deployment designed to automatical
 
 ## Quick Start
 
-The chart defaults to the latest PVC Evictor image:
+The chart defaults to the most recent PVC Evictor image built from main:
 
 ```text
-ghcr.io/llm-d/llm-d-pvc-evictor:latest
+ghcr.io/llm-d/llm-d-pvc-evictor:main
 ```
 
-For reproducible llm-d v0.x deployments, pin `image.tag` to `llm-d-v0.x`.
+For reproducible deployments, pin `image.tag` to a published `sha-<short sha>`
+commit tag or a published release version such as `0.1.0`. The `latest` tag
+tracks the most recent stable release.
+
+The chart uses `image.pullPolicy: Always` to resolve the floating `main` tag
+when a pod starts. Publishing a new image does not restart existing pods.
 
 ```bash
 helm install pvc-evictor ./helm \
@@ -226,7 +231,7 @@ Build image (from `kv_connectors/`):
 make docker-build
 ```
 
-By default, this builds `ghcr.io/llm-d/llm-d-pvc-evictor:latest`. Published
+By default, this builds `ghcr.io/llm-d/llm-d-pvc-evictor:main`. Published
 tags are `latest` (last stable release), `<semver>` (e.g. `0.1.0`, from a `v*`
 release tag), `main` (most recent code merged to main), and `sha-<short sha>`
 (every merged commit to main). Override the target when testing a local or

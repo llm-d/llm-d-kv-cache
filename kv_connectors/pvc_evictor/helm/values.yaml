@@ -5,8 +5,9 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/llm-d/llm-d-pvc-evictor
-  pullPolicy: IfNotPresent
-  tag: "latest"
+  # Resolve the floating main tag when a pod starts.
+  pullPolicy: Always
+  tag: "main"
 
 # Service account to use
 serviceAccountName: default
