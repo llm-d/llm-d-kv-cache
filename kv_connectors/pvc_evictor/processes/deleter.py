@@ -93,15 +93,16 @@ def delete_batch(
     """
     Delete a batch of files using xargs rm -f (batch deletion).
 
-    If xargs fails, logs error and skips the batch (files will be retried in next cycle).
+    If xargs fails or times out, only the files that are gone afterwards are
+    reported as deleted; the rest are retried in the next cycle.
 
-    On success, the parent directory of each deleted file is offered to
-    folder_queue (if provided) so the folder cleaner can reap it once empty.
+    The parent directory of each deleted file is offered to folder_queue
+    (if provided) so the folder cleaner can reap it once empty.
 
     Returns: (files_deleted, bytes_freed, deleted_paths)
     """
     valid_paths = []
-    total_bytes = 0
+    sizes: dict[str, int] = {}
     hot_skipped = 0
     access_time_threshold_seconds = file_access_time_threshold_minutes * 60.0
     now = time.time()
@@ -117,7 +118,7 @@ def delete_batch(
                 hot_skipped += 1
                 continue
             valid_paths.append(path_str)
-            total_bytes += stat.st_size
+            sizes[path_str] = stat.st_size
         except Exception:
             continue
 
@@ -146,34 +147,44 @@ def delete_batch(
         )
 
         if result.returncode == 0:
-            # Offer each freshly-emptied parent directory to the folder cleaner.
-            # We just removed these files, so the parent is a deletion candidate;
-            # os.rmdir in the cleaner is a no-op if another file lands there first.
-            if folder_queue is not None:
-                for parent in {str(Path(f).parent) for f in valid_paths}:
-                    with contextlib.suppress(Exception):
-                        folder_queue.put_nowait(parent)
-            return len(valid_paths), total_bytes, valid_paths
+            deleted_paths = valid_paths
         else:
-            # Log error and skip batch - files will be retried in next cycle
+            # xargs exits non-zero when rm fails on any path, but rm still
+            # removes the others, so report what is actually gone.
+            deleted_paths = _removed_paths(valid_paths)
             logger.error(
-                f"xargs rm failed (returncode={result.returncode}), skipping batch of {len(valid_paths)} files. "
+                f"xargs rm failed (returncode={result.returncode}), "
+                f"{len(valid_paths) - len(deleted_paths)} of {len(valid_paths)} files not deleted. "
                 f"Files will be retried in next cycle."
             )
             if result.stderr:
                 logger.debug(f"xargs stderr: {result.stderr.decode('utf-8', errors='ignore')}")
-            return 0, 0, []
     except subprocess.TimeoutExpired:
+        deleted_paths = _removed_paths(valid_paths)
         logger.error(
-            f"xargs rm timed out, skipping batch of {len(valid_paths)} files. Files will be retried in next cycle."
+            f"xargs rm timed out, {len(valid_paths) - len(deleted_paths)} of {len(valid_paths)} files not deleted. "
+            f"Files will be retried in next cycle."
         )
-        return 0, 0, []
     except Exception as e:
         logger.error(
             f"Batch deletion error: {e}, skipping batch of {len(valid_paths)} files. "
             f"Files will be retried in next cycle."
         )
         return 0, 0, []
+
+    # Offer each freshly-emptied parent directory to the folder cleaner.
+    # We just removed these files, so the parent is a deletion candidate;
+    # os.rmdir in the cleaner is a no-op if another file lands there first.
+    if folder_queue is not None:
+        for parent in {str(Path(f).parent) for f in deleted_paths}:
+            with contextlib.suppress(Exception):
+                folder_queue.put_nowait(parent)
+    return len(deleted_paths), sum(sizes[p] for p in deleted_paths), deleted_paths
+
+
+def _removed_paths(paths: list[str]) -> list[str]:
+    """Return the paths that no longer exist after a failed or interrupted rm."""
+    return [p for p in paths if not os.path.lexists(p)]
 
 
 def delete_file_batch(
