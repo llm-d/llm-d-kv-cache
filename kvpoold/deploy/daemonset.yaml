@@ -29,18 +29,27 @@ spec:
       # The server talks to engines over the socket, not the network, and
       # needs no Kubernetes API access.
       automountServiceAccountToken: false
+      # On OpenShift, run it under a service account that may use an SCC
+      # allowing hostPath volumes and the spc_t SELinux type, e.g. privileged.
       securityContext:
         seccompProfile:
           type: RuntimeDefault
-        # OpenShift: the SCC must allow hostPath volumes, and every engine pod
-        # on the node must set the same seLinuxOptions.level, so its
-        # containers can open the files this server creates.
-        # seLinuxOptions:
-        #   level: s0:c26,c5
+        # On SELinux nodes a container runs as container_t, which cannot create
+        # the socket or the region's files in the host's /dev/shm (tmpfs_t).
+        # Engine pods need the same type to open them. Nodes without SELinux
+        # ignore it.
+        seLinuxOptions:
+          type: spc_t
       # Run only on the nodes that run engines: an engine reaches the server
-      # of its own node only, through the /dev/shm they share.
-      # nodeSelector:
-      #   node.llm-d/kvpoold: "true"
+      # of its own node only, through the /dev/shm they share. Label them with
+      #   oc label node <node> node.llm-d/kvpoold=true
+      nodeSelector:
+        node.llm-d/kvpoold: "true"
+      # Tolerate the engine nodes' taints, e.g. on GPU nodes:
+      # tolerations:
+      #   - key: nvidia.com/gpu
+      #     operator: Exists
+      #     effect: NoSchedule
       containers:
         - name: kvpoold
           # docker build -f kvpoold/Dockerfile -t ghcr.io/llm-d/kvpoold:dev kvpoold/
@@ -56,18 +65,21 @@ spec:
           resources:
             # The pool's pages are pre-faulted into this pod at the first
             # worker's attach and charged to it, so its memory is the pool
-            # plus the process itself.
+            # plus the process itself. Requests equal limits, so the pod is not
+            # among the first evicted: evicting it loses the pool and frees none
+            # of its memory, which stays in the host's /dev/shm.
             requests:
-              cpu: 100m
+              cpu: "1"
               memory: 68Gi
             limits:
               cpu: "1"
-              memory: 72Gi
+              memory: 68Gi
           securityContext:
-            # Group 0 is what the engines share: the region's 0660 files and
-            # the socket are open to a pod of the group whatever uid it runs
-            # as, which is how OpenShift runs pods. The uid comes from the
-            # image (65532).
+            # The region's 0660 files and the socket belong to this group and
+            # are open to it only, so every engine pod this server serves must
+            # have the same gid, as its runAsGroup or in its supplementalGroups.
+            # 0 is the image's default and the group OpenShift gives every pod.
+            # The uid comes from the image (65532).
             runAsGroup: 0
             runAsNonRoot: true
             allowPrivilegeEscalation: false
