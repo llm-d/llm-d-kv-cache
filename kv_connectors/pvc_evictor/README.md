@@ -228,8 +228,9 @@ make docker-build
 
 By default, this builds `ghcr.io/llm-d/llm-d-pvc-evictor:latest`. Published
 tags are `latest` (last stable release), `<semver>` (e.g. `0.1.0`, from a `v*`
-release tag), and `sha-<short sha>` (every merged commit to main). Override
-the target when testing a local or development tag:
+release tag), `main` (most recent code merged to main), and `sha-<short sha>`
+(every merged commit to main). Override the target when testing a local or
+development tag:
 
 ```bash
 make docker-build IMAGE_REPOSITORY=ghcr.io/llm-d/llm-d-pvc-evictor IMAGE_TAG=0.1.0
