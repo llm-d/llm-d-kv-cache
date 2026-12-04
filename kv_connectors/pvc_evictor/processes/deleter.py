@@ -183,8 +183,23 @@ def delete_batch(
 
 
 def _removed_paths(paths: list[str]) -> list[str]:
-    """Return the paths that no longer exist after a failed or interrupted rm."""
-    return [p for p in paths if not os.path.lexists(p)]
+    """Return the paths confirmed gone after a failed or interrupted rm.
+
+    Only a lookup that reports the path missing (ENOENT, or ENOTDIR when a
+    parent is no longer a directory) counts as removed. Any other lstat
+    failure, such as EACCES or EIO, leaves the file's state unknown, so it is
+    treated as still present and retried next cycle instead of being
+    reported (and published as BlockRemoved) while it may still exist.
+    """
+    removed = []
+    for p in paths:
+        try:
+            os.lstat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            removed.append(p)
+        except OSError:
+            continue
+    return removed
 
 
 def delete_file_batch(
