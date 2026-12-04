@@ -18,7 +18,12 @@ from utils.system import setup_logging
 # Constants for timing
 PARTIAL_BATCH_TIMEOUT_SECONDS = 5.0  # Process partial batch after N seconds of inactivity
 
-_model_name_cache: dict[str, str | None] = {}
+_model_name_cache: dict[str, str] = {}
+# Base dirs whose config.json could not be read, mapped to the monotonic time
+# of the failed read. Failures are retried after MODEL_NAME_RETRY_SECONDS so a
+# transient read error does not stop BlockRemoved events for that model.
+_model_name_misses: dict[str, float] = {}
+MODEL_NAME_RETRY_SECONDS = 30.0
 
 # Hash stem of a FileMapper file name: whole hex bytes, at least 8 (16 chars).
 _BLOCK_HASH_STEM_RE = re.compile(r"(?:[0-9a-fA-F]{2}){8,}")
@@ -68,16 +73,30 @@ def extract_model_name(file_path: str, cache_path: str) -> str | None:
 
     base_dir_path = os.path.join(cache_path, match.group(1))
 
-    if base_dir_path in _model_name_cache:
-        return _model_name_cache[base_dir_path]
+    cached = _model_name_cache.get(base_dir_path)
+    if cached is not None:
+        return cached
+
+    now = time.monotonic()
+    missed_at = _model_name_misses.get(base_dir_path)
+    if missed_at is not None and now - missed_at < MODEL_NAME_RETRY_SECONDS:
+        return None
 
     config_path = os.path.join(base_dir_path, "config.json")
     try:
         with open(config_path) as f:
-            model_name = json.load(f).get("model_name")
-    except (OSError, json.JSONDecodeError):
+            config = json.load(f)
+        model_name = config.get("model_name") if isinstance(config, dict) else None
+    except (OSError, ValueError):
         model_name = None
 
+    if not isinstance(model_name, str) or not model_name:
+        # Only successful reads are cached for the process lifetime. A missing,
+        # partially written or unreadable config.json is retried later.
+        _model_name_misses[base_dir_path] = now
+        return None
+
+    _model_name_misses.pop(base_dir_path, None)
     _model_name_cache[base_dir_path] = model_name
     return model_name
 
@@ -207,11 +226,22 @@ def delete_file_batch(
 
     if deleted_paths and event_publisher is not None and cache_path is not None:
         model_hashes = {}
+        unknown_model = 0
         for p in deleted_paths:
             h = extract_block_hash(p)
+            if h is None:
+                continue
             model = extract_model_name(p, str(cache_path))
-            if h is not None and model is not None:
-                model_hashes.setdefault(model, []).append(h)
+            if model is None:
+                unknown_model += 1
+                continue
+            model_hashes.setdefault(model, []).append(h)
+
+        if unknown_model:
+            logger.warning(
+                "Skipped BlockRemoved events for %d deleted blocks: model name not found in config.json",
+                unknown_model,
+            )
 
         for model, hashes in model_hashes.items():
             try:
