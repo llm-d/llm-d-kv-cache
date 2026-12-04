@@ -452,6 +452,46 @@ def test_rm_timeout_reports_the_files_removed_before_it(tmp_path, monkeypatch):
     assert kept.exists()
 
 
+def test_rm_failure_keeps_paths_whose_lookup_fails(tmp_path, monkeypatch):
+    # A permission or I/O error on lstat says nothing about whether the file
+    # is gone; only a confirmed missing path may be reported as removed.
+    now = 2_000_000_000.0
+    monkeypatch.setattr(_deleter.time, "time", lambda: now)
+    removed = tmp_path / "0000000000000001.bin"
+    unreadable = tmp_path / "0000000000000002.bin"
+    for path in (removed, unreadable):
+        path.write_bytes(b"cache")
+        os.utime(path, (now - 7200, now - 7200))
+
+    def failing_rm(args, **kwargs):
+        removed.unlink()
+        return _deleter.subprocess.CompletedProcess(args, 1, b"", b"rm: permission denied")
+
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if str(path) == str(unreadable):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(_deleter.subprocess, "run", failing_rm)
+    monkeypatch.setattr(_deleter.os, "lstat", lstat)
+
+    result = _deleter.delete_batch([str(removed), str(unreadable)], False, logging.getLogger("test"))
+
+    assert result == (1, 5, [str(removed)])
+    assert unreadable.exists()
+
+
+def test_removed_paths_counts_a_path_under_a_replaced_parent(tmp_path):
+    # ENOTDIR: the parent became a regular file, so the old path cannot exist.
+    parent = tmp_path / "de_g0"
+    parent.write_bytes(b"")
+    gone = parent / "0000000000000001.bin"
+
+    assert _deleter._removed_paths([str(gone)]) == [str(gone)]
+
+
 @pytest.mark.parametrize("flush", ["full", "partial", "shutdown"])
 def test_deleter_process_passes_custom_threshold_on_every_flush(tmp_path, monkeypatch, flush):
     now = 2_000_000_000.0
