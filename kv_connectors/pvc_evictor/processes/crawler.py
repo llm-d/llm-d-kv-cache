@@ -13,6 +13,13 @@ from typing import Any
 from utils.file_age import is_recently_accessed
 from utils.logging_helpers import AGGREGATED_LOGGING_INTERVAL_SECONDS, send_stats_to_queue
 from utils.system import setup_logging
+from utils.tmp_files import (
+    is_block_tmp_file,
+    is_probe_tmp_file,
+    is_stale_tmp_file,
+)
+
+from processes.deleter import delete_batch
 
 # Module-level logger for functions
 logger = logging.getLogger(__name__)
@@ -25,6 +32,13 @@ MINUTES_TO_SECONDS = 60.0  # Conversion factor from minutes to seconds
 QUEUE_FULL_SLEEP_SECONDS = 0.1  # Sleep duration when queue is full
 DISCOVERY_LOG_INTERVAL = 10000  # Log every N files discovered
 QUEUE_PUT_TIMEOUT_SECONDS = 0.1  # Timeout for non-blocking queue put
+# Upper bound on temp-file candidates held in memory during a crawl. Reaching it
+# triggers a sweep, so discovery never accumulates an unbounded path list.
+TMP_CANDIDATE_CHUNK_SIZE = 256
+# How often the crawler that owns probe temp files rescans the cache root for
+# them while traversal is paused. They are a handful of files directly under the
+# root, so this is cheap, but not cheap enough to repeat on every pause tick.
+TMP_PROBE_SWEEP_INTERVAL_SECONDS = 60.0
 
 
 def safe_scandir(path: str) -> Iterator[os.DirEntry]:
@@ -111,6 +125,192 @@ def _iter_rank_dirs(cache_path: Path) -> Iterator[os.DirEntry]:
                 stack.append(entry.path)
 
 
+def iter_probe_tmp_files(cache_path: Path) -> Iterator[str]:
+    """Yield O_DIRECT probe temp files left under the cache root.
+
+    vLLM's ``probe_o_direct`` writes ``.o_direct_probe_<random>.tmp`` beside the
+    model's ``config.json``, i.e. in the per-model base directory that sits
+    alongside the ``_r<rank>`` directories rather than inside a hex bucket. Both
+    the root and its immediate children are scanned, so the file is found
+    whichever of the two the deployment uses.
+
+    These files are outside the hex-bucket space the crawlers shard on, so only
+    one crawler should call this (see ``owns_probe_cleanup``) to avoid several
+    processes racing on the same path.
+    """
+    for entry in safe_scandir(str(cache_path)):
+        if entry.is_file(follow_symlinks=False):
+            if is_probe_tmp_file(entry.name):
+                yield entry.path
+        elif entry.is_dir(follow_symlinks=False):
+            for sub_entry in safe_scandir(entry.path):
+                if sub_entry.is_file(follow_symlinks=False) and is_probe_tmp_file(sub_entry.name):
+                    yield sub_entry.path
+
+
+def owns_probe_cleanup(hex_modulo_range: tuple[int, int] | None) -> bool:
+    """Return whether the crawler holding ``hex_modulo_range`` cleans probe temp files.
+
+    Probe temp files sit outside the hex-bucket space the crawlers shard on, so
+    exactly one crawler must handle them instead of every crawler racing on the
+    same path: the one holding hex modulo 0.
+    """
+    if hex_modulo_range is None:
+        return True
+    return hex_modulo_range[0] == 0
+
+
+def sweep_stale_tmp_files(
+    candidates: list[str],
+    *,
+    min_age_seconds: float,
+    batch_size: int,
+    dry_run: bool,
+    logger: logging.Logger,
+    folder_queue: Any = None,
+    now: float | None = None,
+) -> tuple[int, int]:
+    """Remove the stale temp files among ``candidates``; return (deleted, skipped_recent).
+
+    Deliberately independent of the deletion event: an abandoned temp file is
+    garbage whether or not the PVC is under pressure, and it keeps its bucket
+    directory from being reaped.
+
+    Staleness is re-stat'ed for each batch rather than once up front, so a file
+    a writer touches while an earlier batch is being removed is left alone. With
+    a large candidate list and a small batch size the gap between the decision
+    and the unlink would otherwise grow without bound.
+
+    Deletion reuses the deleter's batch path, so DRY_RUN is honoured and
+    failures are logged and non-fatal: anything left behind is retried on the
+    next sweep. ``check_access_time`` is off: eligibility here is modification
+    age against the temp-file threshold, which is independent of the cache-block
+    access-age guard, and a temp file has no reader whose atime would matter.
+    Temp files never carry a block hash, so no BlockRemoved event is published
+    for them.
+    """
+    if min_age_seconds <= 0 or not candidates:
+        return 0, 0
+
+    step = max(batch_size, 1)
+    deleted = 0
+    skipped_recent = 0
+
+    for start in range(0, len(candidates), step):
+        chunk = candidates[start : start + step]
+        # A fresh clock and a fresh stat per batch: the file may have been
+        # touched since this sweep started.
+        batch_now = time.time() if now is None else now
+        batch = [p for p in chunk if is_stale_tmp_file(p, min_age_seconds, batch_now)]
+        skipped_recent += len(chunk) - len(batch)
+        if not batch:
+            continue
+        removed, _, _ = delete_batch(
+            batch,
+            dry_run,
+            logger,
+            folder_queue=folder_queue,
+            check_access_time=False,
+        )
+        deleted += removed
+
+    if deleted or skipped_recent:
+        logger.debug(
+            f"Temp cleanup: deleted={deleted}, skipped_recent={skipped_recent}, "
+            f"min_age={min_age_seconds / MINUTES_TO_SECONDS:.1f}min"
+        )
+    return deleted, skipped_recent
+
+
+class TmpCleanup:
+    """Bounded, pause-tolerant removal of stale vLLM temp files for one crawler.
+
+    Two things this has to get right, both of them about *when* the sweep runs:
+
+    Memory - candidates are buffered only up to ``chunk_size`` and swept as soon
+    as that bound is reached, so a cache carrying many orphaned temp files
+    cannot make discovery grow a path list the size of the cache.
+
+    Progress - ``tick`` is called while traversal is paused as well as at the
+    end of each crawl. Since #741 a full cache-candidate queue holds traversal
+    indefinitely while deletion is off, so cleanup that waited for the crawl to
+    finish would never run on a busy cache; an abandoned temp file is garbage
+    regardless of disk pressure.
+
+    Probe temp files are rescanned from the cache root rather than discovered by
+    the walker, so only the owning crawler does it (``owns_probe_cleanup``) and
+    only every ``probe_interval_seconds``, which keeps a pause tick cheap.
+    """
+
+    def __init__(
+        self,
+        *,
+        cache_path: Path,
+        min_age_seconds: float,
+        batch_size: int,
+        dry_run: bool,
+        logger: logging.Logger,
+        folder_queue: Any = None,
+        owns_probe_files: bool = False,
+        chunk_size: int = TMP_CANDIDATE_CHUNK_SIZE,
+        probe_interval_seconds: float = TMP_PROBE_SWEEP_INTERVAL_SECONDS,
+    ):
+        self._cache_path = cache_path
+        self._min_age_seconds = min_age_seconds
+        self._batch_size = batch_size
+        self._dry_run = dry_run
+        self._logger = logger
+        self._folder_queue = folder_queue
+        self._owns_probe_files = owns_probe_files
+        self._chunk_size = max(chunk_size, 1)
+        self._probe_interval_seconds = probe_interval_seconds
+        self._pending: list[str] = []
+        self._last_probe_sweep = 0.0
+        self.deleted = 0
+        self.skipped_recent = 0
+
+    @property
+    def pending(self) -> int:
+        """Number of discovered candidates not yet swept."""
+        return len(self._pending)
+
+    def on_discovered(self, paths: list[str]):
+        """Take the temp files found in one bucket; sweep once the bound is reached."""
+        self._pending.extend(paths)
+        if len(self._pending) >= self._chunk_size:
+            self.flush()
+
+    def flush(self):
+        """Sweep whatever has been discovered so far."""
+        if not self._pending:
+            return
+        pending = self._pending
+        self._pending = []
+        self._sweep(pending)
+
+    def tick(self, force_probe: bool = False):
+        """Make progress now: used at pause points and at the end of a crawl."""
+        self.flush()
+        if not self._owns_probe_files:
+            return
+        now = time.time()
+        if force_probe or now - self._last_probe_sweep >= self._probe_interval_seconds:
+            self._last_probe_sweep = now
+            self._sweep(list(iter_probe_tmp_files(self._cache_path)))
+
+    def _sweep(self, paths: list[str]):
+        deleted, skipped_recent = sweep_stale_tmp_files(
+            paths,
+            min_age_seconds=self._min_age_seconds,
+            batch_size=self._batch_size,
+            dry_run=self._dry_run,
+            logger=self._logger,
+            folder_queue=self._folder_queue,
+        )
+        self.deleted += deleted
+        self.skipped_recent += skipped_recent
+
+
 def is_dir_empty(dir_path: str) -> bool:
     """Check if a directory is completely empty."""
     try:
@@ -158,6 +358,7 @@ def stream_cache_files_with_mapper(
     on_empty_folder_discovered: Any = None,
     folder_queue: Any = None,
     dir_cleanup_ttl_seconds: float = 0.0,
+    on_tmp_files_discovered: Any = None,
 ) -> Iterator[Path]:
     """
     Stream cache files under the collapsed FileMapper layout introduced in #585.
@@ -173,6 +374,14 @@ def stream_cache_files_with_mapper(
 
     Empty directories encountered along the way are offered to the folder
     cleaner via folder_queue, subject to the dir_cleanup_ttl_seconds age guard.
+
+    If on_tmp_files_discovered is given, vLLM block temp files
+    (``<hash>.bin_<random>.tmp``) seen in the same scandir pass are reported to
+    it instead of being yielded, so they never enter the disk-pressure deletion
+    queue. They are reported one bucket at a time, once that bucket's scandir
+    has been drained: the callback may unlink them straight away without racing
+    an open directory iterator, and the buffer never holds more than a single
+    bucket's worth of paths. Staleness is decided by the caller.
 
     Yields Path objects.
     """
@@ -216,11 +425,22 @@ def stream_cache_files_with_mapper(
                 has_hex2_dirs = True
 
                 has_bin_files = False
+                bucket_tmp_files: list[str] = []
                 for bin_file_entry in safe_scandir(hex2_dir.path):
                     if bin_file_entry.is_file() and bin_file_entry.name.endswith(".bin"):
                         has_bin_files = True
                         yield Path(bin_file_entry.path)
+                    elif on_tmp_files_discovered is not None and is_block_tmp_file(bin_file_entry.name):
+                        # Collected, not yielded: a temp file is not a cache block,
+                        # so it must not reach the deleter's queue or its events.
+                        bucket_tmp_files.append(bin_file_entry.path)
 
+                if bucket_tmp_files:
+                    on_tmp_files_discovered(bucket_tmp_files)
+
+                # A bucket holding only a stale temp file still counts as having no
+                # .bin files; it stays un-rmdir-able until temp cleanup removes the
+                # file, after which a later sweep reaps the directory.
                 if not has_bin_files:
                     queue_folder(hex2_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
 
@@ -278,6 +498,8 @@ def crawler_process(
     min_queue_size = config_dict["file_queue_min_size"]
     max_queue_size = config_dict["file_queue_maxsize"]
     access_time_threshold_seconds = config_dict["file_access_time_threshold_minutes"] * MINUTES_TO_SECONDS
+    enable_tmp_cleanup = config_dict.get("enable_tmp_cleanup", False)
+    tmp_min_age_seconds = config_dict.get("tmp_file_min_age_minutes", 0.0) * MINUTES_TO_SECONDS
 
     # Convert decimal range to hex characters for clarity
     if modulo_range_min == modulo_range_max:
@@ -305,6 +527,19 @@ def crawler_process(
     files_skipped = 0
     files_skipped_stat_error = 0
     empty_folders_queued = 0
+    tmp_cleanup = (
+        TmpCleanup(
+            cache_path=cache_path,
+            min_age_seconds=tmp_min_age_seconds,
+            batch_size=config_dict["deletion_batch_size"],
+            dry_run=config_dict["dry_run"],
+            logger=logger,
+            folder_queue=folder_queue,
+            owns_probe_files=owns_probe_cleanup(hex_modulo_range),
+        )
+        if enable_tmp_cleanup
+        else None
+    )
     stat_error_samples = []  # Store first few stat errors for logging
     max_stat_error_samples = 3
     last_stats_send_time = time.time()
@@ -322,6 +557,14 @@ def crawler_process(
         nonlocal empty_folders_queued
         empty_folders_queued += 1
 
+    def on_pause():
+        # Every pause point: traversal held before advancing, and a candidate
+        # held across a full queue. Temp cleanup gets a chance to progress here
+        # because since #741 either pause can last indefinitely.
+        report_stats()
+        if tmp_cleanup is not None:
+            tmp_cleanup.tick()
+
     def report_stats():
         nonlocal last_stats_send_time
         if time.time() - last_stats_send_time < AGGREGATED_LOGGING_INTERVAL_SECONDS:
@@ -337,6 +580,8 @@ def crawler_process(
                 "files_skipped": files_skipped,
                 "files_skipped_stat_error": files_skipped_stat_error,
                 "empty_folders_queued": empty_folders_queued,
+                "tmp_files_deleted": tmp_cleanup.deleted if tmp_cleanup else 0,
+                "tmp_files_skipped_recent": tmp_cleanup.skipped_recent if tmp_cleanup else 0,
                 "queue_size": queue_size,
                 "deletion_active": deletion_event.is_set(),
             },
@@ -355,6 +600,7 @@ def crawler_process(
                 on_empty_folder_discovered=on_empty_folder,
                 folder_queue=folder_queue,
                 dir_cleanup_ttl_seconds=config_dict.get("dir_cleanup_ttl_seconds", 0.0),
+                on_tmp_files_discovered=tmp_cleanup.on_discovered if tmp_cleanup else None,
             )
 
             for file_path in admitted_files(
@@ -364,7 +610,7 @@ def crawler_process(
                 shutdown_event,
                 min_queue_size,
                 max_queue_size,
-                report_stats,
+                on_pause,
             ):
                 files_discovered += 1
                 current_time = time.time()
@@ -392,14 +638,14 @@ def crawler_process(
                 while not shutdown_event.is_set():
                     target_size = max_queue_size if deletion_event.is_set() else min_queue_size
                     if not deletion_event.is_set() and get_queue_size() >= min_queue_size:
-                        report_stats()
+                        on_pause()
                         shutdown_event.wait(QUEUE_FULL_SLEEP_SECONDS)
                         continue
                     try:
                         file_queue.put(str(file_path), timeout=QUEUE_PUT_TIMEOUT_SECONDS)
                         break
                     except queue.Full:
-                        report_stats()
+                        on_pause()
                 else:
                     break
 
@@ -425,6 +671,12 @@ def crawler_process(
                         f"(queued {files_queued}, queue={queue_size}, deletion={deletion_state})"
                     )
 
+            # The crawl is finished, so no scandir is open under the cache root.
+            # Anything still buffered is swept here, together with the probe
+            # files whose periodic rescan this crawl may have skipped.
+            if tmp_cleanup is not None:
+                tmp_cleanup.tick(force_probe=True)
+
             # If we've scanned everything, wait a bit before rescanning
             shutdown_event.wait(1.0)
 
@@ -437,5 +689,6 @@ def crawler_process(
             f"Crawler P{process_num} stopping - discovered {files_discovered}, "
             f"queued {files_queued}, skipped {files_skipped} (access_time), "
             f"skipped_stat_error {files_skipped_stat_error}, "
-            f"queued {empty_folders_queued} empty folders for cleanup"
+            f"queued {empty_folders_queued} empty folders for cleanup, "
+            f"deleted {tmp_cleanup.deleted if tmp_cleanup else 0} stale temp files"
         )
