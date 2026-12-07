@@ -64,8 +64,8 @@ class Attach(_Call):
     rank: int | None
     """The GPU worker's rank; None for the scheduler."""
     kv_bytes_per_chunk: int
-    """The bytes of one chunk across every rank of the engine. The first worker's
-    attach fixes the region's row stride to it."""
+    """The bytes of one chunk across every rank of the engine. It must be the
+    region's chunk size, the server's ``--kv-bytes-per-chunk``."""
 
 
 class Lookup(_Call):
@@ -156,10 +156,9 @@ class AttachOk(_Call):
 
 
 class Refused(_Call):
-    """A request that is not served: an attach of another protocol version, a
-    scheduler's attach before any worker of the pool has attached, an attach
-    when the region cannot be created, or a PrepareLoad of a key the client
-    did not commit to."""
+    """A request that is not served: an attach of another protocol version or
+    of another chunk size than the region's, or a PrepareLoad of a key the
+    client did not commit to."""
 
     reason: str
 

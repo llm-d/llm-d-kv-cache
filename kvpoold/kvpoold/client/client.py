@@ -70,7 +70,8 @@ from kvpoold.client.session import Session
 logger = logging.getLogger(__name__)
 
 DEFAULT_ATTACH_TIMEOUT_MS = 300_000
-"""The first attach waits while the server creates and pre-faults the whole pool."""
+"""A process that starts with the server waits while the server pre-faults the
+whole pool, since the server binds its socket only after that."""
 
 DEFAULT_CALL_TIMEOUT_MS = 1000
 """How long the scheduler waits for one reply. The server answers in well under a

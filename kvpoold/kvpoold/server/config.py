@@ -14,6 +14,7 @@
 
 """``ServerConfig``: everything a pool server is started with."""
 
+import mmap
 from dataclasses import dataclass
 
 
@@ -25,7 +26,26 @@ class ServerConfig:
     """Directory for the region's files, e.g. ``/host-shm``."""
     pool_bytes: int
     """Size of the shared CPU pool."""
+    kv_bytes_per_chunk: int
+    """Size of one chunk of the pool: the ``kv_bytes_per_chunk`` that every engine
+    on the node attaches with. The pool holds ``pool_bytes // kv_bytes_per_chunk``
+    chunks."""
     cache_policy: str = "lru"
     """vLLM's cache policy for the pool, by name."""
     cache_policy_module_path: str | None = None
     """Module to load ``cache_policy`` from when it is not one of vLLM's built-in policies."""
+
+    def __post_init__(self) -> None:
+        # vLLM's region maps whole pages per chunk.
+        if self.kv_bytes_per_chunk <= 0 or self.kv_bytes_per_chunk % mmap.PAGESIZE:
+            raise ValueError(
+                f"the chunk size must be a positive multiple of the page size ({mmap.PAGESIZE} bytes), "
+                f"not {self.kv_bytes_per_chunk} bytes"
+            )
+        if self.pool_bytes < self.kv_bytes_per_chunk:
+            raise ValueError(f"a pool of {self.pool_bytes} bytes holds no chunk of {self.kv_bytes_per_chunk} bytes")
+
+    @property
+    def num_chunks(self) -> int:
+        """How many chunks the pool holds."""
+        return self.pool_bytes // self.kv_bytes_per_chunk

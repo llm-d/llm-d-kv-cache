@@ -19,16 +19,14 @@ engine process has a DEALER to it. As in vLLM's CPU EC connector, a message
 arrives as the sender's identity (routing id), an empty delimiter and one msgpack payload,
 and a reply goes back the same way.
 
-The first worker's attach creates and pre-faults the region before it is
-answered, so that reply can take as long as pre-faulting the pool; engines wait
-for it. The region's size in chunks comes from the pool's bytes and that
-worker's ``kv_bytes_per_chunk``.
-
 Start and stop: at start, the server removes the region files an earlier
-instance left in the region directory, and the pool starts empty with no
-region. Engines that hold the earlier instance's region must be restarted. The
-server's ``serve`` loops until it is told to stop, and ``close`` closes the
-sockets; the region's files stay.
+instance left in the region directory, then creates the pool's records and its
+region, pre-faulting every page, and only then binds its socket, so engines
+cannot reach it before the pool exists. The region holds ``pool_bytes //
+kv_bytes_per_chunk`` chunks of the configured chunk size, and an attach with
+another chunk size is refused. Engines that hold the earlier instance's region
+must be restarted. The server's ``serve`` loops until it is told to stop, and
+``close`` closes the sockets; the region's files stay.
 """
 
 import logging
@@ -73,18 +71,25 @@ logger = logging.getLogger(__name__)
 
 class KVPooldServer:
     def __init__(self, config: ServerConfig) -> None:
-        Pool.validate_config(config.cache_policy, config.cache_policy_module_path)
         self.config = config
-
-        self.region: ShmFileRegion | None = None
-        """None until the first worker's attach creates it."""
-        self.pool: Pool | None = None
-        """None until the region exists."""
+        # The records first: a cache policy that cannot start costs no pre-fault.
+        self.pool = Pool(
+            config.num_chunks,
+            config.cache_policy,
+            cache_policy_module_path=config.cache_policy_module_path,
+        )
+        # A new instance starts a new region, so the files of an earlier one are of no use.
+        remove_region_files(config.region_dir)
+        self.region: ShmFileRegion = create_region(config.region_dir, config.num_chunks, config.kv_bytes_per_chunk)
+        logger.info(
+            "Created the region: %d chunks of %d bytes in %d files",
+            self.region.num_chunks,
+            self.region.kv_bytes_per_chunk,
+            len(self.region.segments),
+        )
         self._client_id_by_identity: dict[bytes, str] = {}
         """Each attached scheduler's routing id (zmq identity), to its client id.
         A GPU worker sends nothing after its attach, so it has no entry."""
-        # A new instance starts a new region, so the files of an earlier one are of no use.
-        remove_region_files(self.config.region_dir)
 
         self._zmq_ctx = zmq.Context()
         self._router = make_zmq_socket(self._zmq_ctx, config.address, zmq.ROUTER, bind=True, linger=0)
@@ -93,7 +98,7 @@ class KVPooldServer:
 
     @property
     def clients(self) -> dict[str, ClientContext]:
-        return self.pool.clients if self.pool is not None else {}
+        return self.pool.clients
 
     # --- Loop ---------------------------------------------------------------
 
@@ -124,8 +129,7 @@ class KVPooldServer:
         # The manager's counters are per batch and are reset when they are read,
         # so read them once a batch.
         # TODO: export these as the server's stats instead of dropping them.
-        if self.pool is not None:
-            self.pool.get_stats()
+        self.pool.get_stats()
         return handled
 
     def close(self) -> None:
@@ -175,7 +179,6 @@ class KVPooldServer:
         """Serve one message from an attached client; return the reply to a
         request, or None for a notice."""
         pool = self.pool
-        assert pool is not None
         match message:
             case Lookup():
                 result = pool.lookup(client, message.req_id, message.key)
@@ -228,15 +231,13 @@ class KVPooldServer:
         if msg.version != PROTOCOL_VERSION:
             return refuse(f"protocol version {msg.version}; this pool server speaks {PROTOCOL_VERSION}")
 
-        # A GPU worker attaches once and keeps no connection, so a scheduler is
-        # let in whenever the pool exists.
-        if msg.rank is None and self.region is None:
-            return refuse("no GPU worker has attached, so the pool does not exist yet")
-
-        reason = self._check_layout(msg)
-        if reason is not None:
-            return refuse(reason)
-        assert self.region is not None and self.pool is not None
+        # Every engine copies with the chunk size it sends, so one that copies in
+        # a different size would not line up with the region's chunks.
+        if msg.kv_bytes_per_chunk != self.region.kv_bytes_per_chunk:
+            return refuse(
+                f"a chunk of {msg.kv_bytes_per_chunk} bytes; the pool's chunks are "
+                f"{self.region.kv_bytes_per_chunk} bytes (kvpoold's --kv-bytes-per-chunk)"
+            )
 
         context = self.pool.attach_client(msg.client_id)
         if msg.rank is None:
@@ -247,43 +248,3 @@ class KVPooldServer:
 
         logger.info("Attached %s (rank %s)", msg.client_id, msg.rank)
         return AttachOk(call_id=msg.call_id, region=self.region)
-
-    def _check_layout(self, msg: Attach) -> str | None:
-        """Fix the pool's layout on the first attach, by creating the pool and its
-        region; return why this attach does not fit that layout, or None. A failed
-        first attach creates nothing, so the next first attach tries again."""
-        if self.region is not None:
-            # The region's files are sized for the first worker's chunks, and every
-            # engine copies with the chunk size it sends, so one that copies in a
-            # different size would not line up with the region's chunks.
-            if msg.kv_bytes_per_chunk != self.region.kv_bytes_per_chunk:
-                return (
-                    f"a chunk of {msg.kv_bytes_per_chunk} bytes; the pool's chunks are "
-                    f"{self.region.kv_bytes_per_chunk} bytes"
-                )
-            return None
-        try:
-            num_chunks = self.config.pool_bytes // msg.kv_bytes_per_chunk
-            if num_chunks < 1:
-                raise ValueError(
-                    f"a pool of {self.config.pool_bytes} bytes holds no chunk of {msg.kv_bytes_per_chunk} bytes"
-                )
-            # The records first: a cache policy that cannot start costs no pre-fault.
-            pool = Pool(
-                num_chunks,
-                self.config.cache_policy,
-                cache_policy_module_path=self.config.cache_policy_module_path,
-            )
-            region = create_region(self.config.region_dir, num_chunks, msg.kv_bytes_per_chunk)
-        except Exception as e:
-            logger.exception("Could not create the pool")
-            return f"the pool could not be created: {e}"
-        # Set together: the server has a pool exactly when it has a region.
-        self.region, self.pool = region, pool
-        logger.info(
-            "Created the region: %d chunks of %d bytes in %d files",
-            region.num_chunks,
-            region.kv_bytes_per_chunk,
-            len(region.segments),
-        )
-        return None

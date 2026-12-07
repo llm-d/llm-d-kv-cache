@@ -4,11 +4,11 @@
 
 `kvpoold` runs once per node. It owns the pool's records; the KV data lives in a shared region that every engine on the node maps.
 
-- **The region** is one or more segment files in `--region-dir` (`kvpoold.mmap`, `kvpoold.mmap.1`, ...), split by vLLM's `SharedOffloadRegion`. The first GPU worker's attach creates the pool: the records, then the region, whose pages the server pre-faults so their memory is charged to its pod. The chunk size is that worker's `kv_bytes_per_chunk`, and the number of chunks is `--pool-bytes` divided by it. Every later attach must send the same chunk size, since each engine copies with the size it sends. The server then keeps no mapping or file descriptor of the files; they keep their pages and outlive the server. Each GPU worker maps the whole region and copies its own rank's bytes of each chunk.
+- **The region** is one or more segment files in `--region-dir` (`kvpoold.mmap`, `kvpoold.mmap.1`, ...), split by vLLM's `SharedOffloadRegion`. The server creates the pool at start: the records, then the region, whose pages it pre-faults so their memory is charged to its pod. The chunk size is `--kv-bytes-per-chunk`, and the number of chunks is `--pool-bytes` divided by it. Every attach must send that chunk size, since each engine copies with the size it sends. The server then keeps no mapping or file descriptor of the files; they keep their pages and outlive the server. Each GPU worker maps the whole region and copies its own rank's bytes of each chunk.
 - **The records** are vLLM's `CPUOffloadingManager` over the region's chunks, shared by every engine, so chunk allocation, eviction and the cache policy are vLLM's. Keys are vLLM's, so engines that compute the same tokens share chunks.
 - **Copies** never go through the server. A GPU worker copies between its GPU and the region with vLLM's `CPUOffloadingWorker`; the server hands out chunk ids.
 
-A first attach that fails creates nothing, and the next one tries again. Later attaches are accepted whatever layout or model they carry: every engine on the node must match the first, and nothing checks it.
+Attaches with the pool's chunk size are accepted whatever layout or model they carry: every engine on the node must run the same model and config, and nothing checks it.
 
 ## Pins and writes
 
@@ -27,7 +27,7 @@ A GPU worker that the server refuses, or that cannot reach the server or map its
 
 ## Start and stop
 
-At start, the server removes the region files in `--region-dir` and starts with no region and an empty pool. A scheduler's attach is refused until the first GPU worker has attached.
+At start, the server removes the region files in `--region-dir`, creates the pool's records and a new region, and pre-faults every page. It binds its socket only then, so an engine can attach only to a pool that exists. A cache policy that cannot start, a chunk size that is not a positive multiple of the page size, a pool smaller than one chunk, or a region that does not fit in `--region-dir` fails the start. The pool starts empty.
 
 On SIGTERM or SIGINT, the server stops its loop and closes its sockets. The region's files stay until the next server removes them. Engines attached to a stopped server serve without the pool from their next request on.
 

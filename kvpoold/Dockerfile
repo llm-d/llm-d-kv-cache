@@ -119,7 +119,7 @@ RUN mkdir -p /host-shm && chown 65532:0 /host-shm && chmod 0770 /host-shm
 USER 65532:0
 WORKDIR /
 
-# --pool-bytes, --address and --region-dir are required, so the deployment
+# --pool-bytes, --kv-bytes-per-chunk, --address and --region-dir are required, so the deployment
 # supplies them; see docs/deployment.md.
 #
 # The umask is what makes the socket reachable: ZMQ creates it with the process

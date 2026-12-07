@@ -257,7 +257,8 @@ def test_the_config_info_labels_are_the_pools_values(engine):
 
 
 def test_an_unattached_manager_reports_what_vllms_base_manager_reports(make_spec):
-    manager = make_spec().get_manager()  # No worker attached first, so the server refuses it.
+    # Another chunk size than the pool's, so the server refuses it.
+    manager = make_spec(kv_bytes_per_block=2 * KV_BYTES_PER_BLOCK).get_manager()
     try:
         assert manager.config_info() == OffloadingManager.config_info(manager)
     finally:
@@ -299,9 +300,8 @@ def test_a_key_committed_by_two_requests_is_released_twice(engine, read_stats):
 
 
 def test_an_engine_the_server_refused_misses_every_lookup_and_skips_every_store(make_spec):
-    spec = make_spec()
-    # No worker attached first, so the server refuses the scheduler.
-    manager = spec.get_manager()
+    # Another chunk size than the pool's, so the server refuses the scheduler.
+    manager = make_spec(kv_bytes_per_block=2 * KV_BYTES_PER_BLOCK).get_manager()
     try:
         assert settle(manager, key(0), ReqContext(req_id="load")) is LookupResult.MISS
         assert manager.prepare_store([key(0)], ReqContext(req_id="store"), trigger=TRIGGER) is None

@@ -45,12 +45,10 @@ A message that does not decode is dropped, and so is a notice from a connection 
 
 ## Attach
 
-The first `Attach` with a rank creates the pool from its `kv_bytes_per_chunk`, and is answered once the server has pre-faulted it. The server refuses:
+The pool and its region exist from the server's start, so a GPU worker or a scheduler may attach in any order. The server refuses:
 
 - an `Attach` of another protocol version;
-- a scheduler's `Attach` before any GPU worker has attached;
-- an `Attach` when the pool cannot be created: the pool holds no chunk of `kv_bytes_per_chunk` bytes, the cache policy fails to start, or the region's files cannot be created. Nothing is created, and the next worker's `Attach` tries again;
-- an `Attach` whose `kv_bytes_per_chunk` differs from the region's, since every engine copies with the chunk size it sends.
+- an `Attach` whose `kv_bytes_per_chunk` differs from the region's (the server's `--kv-bytes-per-chunk`), since every engine copies with the chunk size it sends.
 
 Every other `Attach` is answered with the region.
 
