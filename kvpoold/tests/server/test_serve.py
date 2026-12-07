@@ -14,8 +14,6 @@
 
 """Serving engines over ZMQ: lookups, loads, stores, leaving and malformed messages."""
 
-import pytest
-
 from kvpoold.api.v1 import (
     CommitHits,
     CompletedTransfer,
@@ -33,9 +31,8 @@ from kvpoold.api.v1 import (
     StoreSpec,
     UnknownClient,
 )
-from kvpoold.server.app import KVPooldServer
 
-from .conftest import POOL_CHUNKS, server_config
+from .conftest import POOL_CHUNKS
 from .fake_engine import FakeEngineProcess, key
 from .helpers import barrier, commit, lookup, store
 from .invariants import stats
@@ -190,8 +187,3 @@ def test_a_request_the_server_fails_to_serve_is_refused(tier, engine, monkeypatc
     # The server goes on serving.
     monkeypatch.undo()
     assert isinstance(scheduler.call(Lookup, req_id="r2", key=key(0)), LookupOk)
-
-
-def test_an_unknown_cache_policy_fails_at_start(tmp_path):
-    with pytest.raises(ValueError):
-        KVPooldServer(server_config(tmp_path, cache_policy="no-such-policy"))

@@ -43,7 +43,6 @@ from typing import TYPE_CHECKING
 from vllm.v1.kv_offload.base import LookupResult, ReqContext, StoreTrigger
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
-from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 
 from kvpoold.api.v1 import OffloadKey
 from kvpoold.server.clients import ClientContext
@@ -60,12 +59,6 @@ so every store passes the same one."""
 
 
 class Pool:
-    @staticmethod
-    def validate_config(cache_policy: str, cache_policy_module_path: str | None) -> None:
-        """Fail fast, before any region is created, on a cache policy that cannot
-        be loaded."""
-        CachePolicyFactory.get_cache_policy_cls(cache_policy, cache_policy_module_path)
-
     def __init__(
         self,
         num_chunks: int,

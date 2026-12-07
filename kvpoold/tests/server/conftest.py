@@ -29,6 +29,7 @@ def server_config(region_dir, **fields) -> ServerConfig:
         address=f"ipc://{region_dir}/tier.sock",
         region_dir=str(region_dir),
         pool_bytes=POOL_CHUNKS * KV_BYTES_PER_CHUNK,
+        kv_bytes_per_chunk=KV_BYTES_PER_CHUNK,
     )
     return ServerConfig(**{**defaults, **fields})
 

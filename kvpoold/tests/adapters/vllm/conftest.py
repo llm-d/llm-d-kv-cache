@@ -92,7 +92,9 @@ def kv_caches(page_size_bytes: int = KV_BYTES_PER_BLOCK) -> CanonicalKVCaches:
 @pytest.fixture
 def running_tier(tmp_path):
     """A pool server with a pool of ``POOL_CHUNKS`` chunks, serving in a thread."""
-    tier = RunningTier(server_config(tmp_path, pool_bytes=POOL_CHUNKS * KV_BYTES_PER_BLOCK))
+    tier = RunningTier(
+        server_config(tmp_path, pool_bytes=POOL_CHUNKS * KV_BYTES_PER_BLOCK, kv_bytes_per_chunk=KV_BYTES_PER_BLOCK)
+    )
     yield tier
     tier.stop()
 

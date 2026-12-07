@@ -58,16 +58,18 @@ spec:
           args:
             - --pool-bytes
             - "68719476736" # 64 GiB; the node's /dev/shm must have room for it
+            - --kv-bytes-per-chunk
+            - "2097152" # an example: set the engines' chunk size; see docs/deployment.md
             - --address
             - ipc:///host-shm/kvpoold.sock # each engine's kvpoold_address
             - --region-dir
             - /host-shm
           resources:
-            # The pool's pages are pre-faulted into this pod at the first
-            # worker's attach and charged to it, so its memory is the pool
-            # plus the process itself. Requests equal limits, so the pod is not
-            # among the first evicted: evicting it loses the pool and frees none
-            # of its memory, which stays in the host's /dev/shm.
+            # The pool's pages are pre-faulted into this pod at start and
+            # charged to it, so its memory is the pool plus the process itself.
+            # Requests equal limits, so the pod is not among the first evicted:
+            # evicting it loses the pool and frees none of its memory, which
+            # stays in the host's /dev/shm.
             requests:
               cpu: "1"
               memory: 68Gi

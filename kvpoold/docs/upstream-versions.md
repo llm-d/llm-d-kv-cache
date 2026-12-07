@@ -11,7 +11,7 @@ What kvpoold uses from vLLM:
 | vLLM API | Used by | Why |
 |---|---|---|
 | `SharedOffloadRegion(..., mmap_path=...)`, `REGION_SEGMENTS` | server, adapter | The server creates the region's files under names it chooses, and server and engines split the region into the same segment files. |
-| `CPUOffloadingManager`, `CachePolicyFactory` | server | The pool's records, chunk allocation, eviction and cache policy. |
+| `CPUOffloadingManager` | server | The pool's records, chunk allocation, eviction and cache policy, which it loads by name. |
 | `OffloadingManager`, `ReqContext`, `LookupResult`, `PrepareStoreOutput`, `CPULoadStoreSpec` | server, adapter | The manager interface the adapter implements and the server calls, and its types. |
 | `StepEndContext`, `CompletedTransfer`, `StepResult` | adapter | `on_step_end`: the step's finished transfers, which the adapter sends to the server in one notice, and what it reports back. |
 | `StoreTrigger` | server, adapter | Required by vLLM's store calls. The server passes the same one to every store. |

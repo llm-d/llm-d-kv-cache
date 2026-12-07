@@ -124,8 +124,12 @@ def test_the_scheduler_attaches_after_its_workers_and_gets_the_same_region(make_
     assert attach(spec, rank=None) == worker_region
 
 
-def test_a_scheduler_with_no_attached_worker_is_refused(make_spec):
-    assert attach(make_spec(), rank=None) is None
+def test_a_scheduler_attaches_before_its_workers(make_spec, running_tier):
+    assert attach(make_spec(), rank=None) == running_tier.server.region
+
+
+def test_a_worker_of_another_chunk_size_serves_without_the_pool(make_spec):
+    assert attach(make_spec(kv_bytes_per_block=2 * KV_BYTES_PER_BLOCK), rank=0) is None
 
 
 def test_the_client_sends_the_specs_chunk_size(make_spec):

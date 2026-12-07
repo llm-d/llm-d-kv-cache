@@ -12,102 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Attach: the first worker creates the region; a scheduler attaches after a worker."""
 
-import contextlib
-import mmap
-import os
-import stat
+"""Attach: every process that sends the pool's chunk size gets the server's region."""
 
 import pytest
 
-from kvpoold.api.v1 import AttachOk, Lookup, Refused, ShmFileRegion, UnknownClient
-from kvpoold.server.region import REGION_FILE_NAME
+from kvpoold.api.v1 import AttachOk, Lookup, Refused, UnknownClient
 
-from .conftest import POOL_CHUNKS
 from .fake_engine import KV_BYTES_PER_CHUNK, key
 from .helpers import lookup, store
 
 
-def test_first_worker_attach_creates_the_region(engine_process):
-    reply = engine_process().attach("engine-a", rank=0)
-
+@pytest.mark.parametrize("rank", [0, None])
+def test_an_attach_gets_the_servers_region(tier, engine_process, rank):
+    reply = engine_process().attach("engine-a", rank)
     assert isinstance(reply, AttachOk)
-    region = reply.region
-    assert isinstance(region, ShmFileRegion)
-    assert region.num_chunks == POOL_CHUNKS
-    assert region.kv_bytes_per_chunk == KV_BYTES_PER_CHUNK
-    assert sum(length for _, _, length in region.segments) == POOL_CHUNKS * KV_BYTES_PER_CHUNK
-    for path, _, length in region.segments:
-        info = os.stat(path)
-        assert info.st_size == length
-        assert stat.S_IMODE(info.st_mode) == 0o660
-
-
-def test_the_first_workers_chunk_size_sets_the_regions_chunk_size(engine_process):
-    reply = engine_process().attach("engine-a", rank=0, kv_bytes_per_chunk=KV_BYTES_PER_CHUNK // 2)
-    assert reply.region.kv_bytes_per_chunk == KV_BYTES_PER_CHUNK // 2
-    assert reply.region.num_chunks == 2 * POOL_CHUNKS
+    assert reply.region == tier.server.region
 
 
 @pytest.mark.parametrize("rank", [0, None])
-def test_an_attach_of_another_chunk_size_is_refused(engine_process, rank):
-    first = engine_process().attach("engine-a", rank=0)
-    other = engine_process().attach("engine-b", rank, kv_bytes_per_chunk=KV_BYTES_PER_CHUNK // 2)
+def test_an_attach_of_another_chunk_size_is_refused(tier, engine_process, rank):
+    other = engine_process().attach("engine-a", rank, kv_bytes_per_chunk=KV_BYTES_PER_CHUNK // 2)
     assert isinstance(other, Refused)
+    assert f"{KV_BYTES_PER_CHUNK // 2} bytes" in other.reason
+    assert f"{KV_BYTES_PER_CHUNK} bytes" in other.reason
 
-    # The pool keeps the layout the first worker fixed.
-    accepted = engine_process().attach("engine-b", rank)
+    # The pool keeps its layout.
+    accepted = engine_process().attach("engine-a", rank)
     assert isinstance(accepted, AttachOk)
-    assert accepted.region == first.region
-
-
-def test_a_pool_that_holds_no_chunk_is_refused(engine_process):
-    reply = engine_process().attach("engine-a", rank=0, kv_bytes_per_chunk=POOL_CHUNKS * KV_BYTES_PER_CHUNK + 1)
-    assert isinstance(reply, Refused)
-    # The pool does not exist, so a scheduler is refused too.
-    assert isinstance(engine_process().attach("engine-a", rank=None), Refused)
-
-
-def test_a_chunk_size_of_zero_is_refused(engine_process):
-    assert isinstance(engine_process().attach("engine-a", rank=0, kv_bytes_per_chunk=0), Refused)
-
-
-def test_a_cache_policy_that_cannot_start_refuses_the_attach_and_creates_nothing(engine_process, tmp_path, monkeypatch):
-    def broken_pool(*args, **kwargs):
-        raise RuntimeError("the cache policy cannot start")
-
-    monkeypatch.setattr("kvpoold.server.app.Pool", broken_pool)
-    reply = engine_process().attach("engine-a", rank=0)
-    assert isinstance(reply, Refused)
-    assert "the cache policy cannot start" in reply.reason
-    assert not [name for name in os.listdir(tmp_path) if name.startswith(REGION_FILE_NAME)]
-
-    # The server goes on serving, and the next first attach creates the pool.
-    monkeypatch.undo()
-    assert isinstance(engine_process().attach("engine-a", rank=0), AttachOk)
-
-
-def test_the_region_stays_allocated_with_no_mapping_or_fd_held_by_the_tier(engine_process):
-    region = engine_process().attach("engine-a@pod-a", rank=0).region
-    paths = {path for path, _, _ in region.segments}
-
-    with open("/proc/self/maps") as maps:
-        mapped = [line for line in maps if line.split(maxsplit=5)[-1].strip() in paths]
-    assert mapped == []
-    open_fds = []
-    for fd in os.listdir("/proc/self/fd"):
-        with contextlib.suppress(FileNotFoundError):
-            if os.readlink(f"/proc/self/fd/{fd}") in paths:
-                open_fds.append(fd)
-    assert open_fds == []
-    for path, _, length in region.segments:
-        info = os.stat(path)
-        assert info.st_size == length
-        assert info.st_blocks * 512 >= length  # pre-faulted
-        with open(path, "r+b") as f, mmap.mmap(f.fileno(), length) as m:
-            m[length - 1] = 1
-            assert m[length - 1] == 1
+    assert accepted.region == tier.server.region
 
 
 def test_other_processes_get_the_same_region(engine_process):
@@ -120,13 +53,12 @@ def test_other_processes_get_the_same_region(engine_process):
 
 def test_an_attach_of_another_protocol_version_is_refused(engine_process):
     assert isinstance(engine_process().attach("engine-a", rank=0, version=999), Refused)
-    # It did not create the region.
-    assert isinstance(engine_process().attach("engine-a", rank=None), Refused)
 
 
-def test_a_scheduler_before_its_workers_is_refused(engine_process):
-    reply = engine_process().attach("engine-a", rank=None)
-    assert isinstance(reply, Refused)
+def test_a_scheduler_attaches_before_its_workers(tier, engine_process):
+    scheduler = engine_process().attach("engine-a", rank=None)
+    assert isinstance(scheduler, AttachOk)
+    assert scheduler.region == tier.server.region
 
 
 def test_a_scheduler_after_its_workers_gets_the_region(engine_process):

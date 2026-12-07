@@ -31,6 +31,13 @@ def parse_args(argv: list[str] | None = None) -> tuple[ServerConfig, str]:
     )
     parser.add_argument("--pool-bytes", type=int, required=True, help="Size of the shared CPU pool.")
     parser.add_argument(
+        "--kv-bytes-per-chunk",
+        type=int,
+        required=True,
+        help="Size of one chunk: the kv_bytes_per_chunk every engine on the node attaches with. "
+        "An engine that attaches with another size is refused, and its log names the size it sent.",
+    )
+    parser.add_argument(
         "--address",
         required=True,
         help="ZMQ endpoint to bind, e.g. ipc:///host-shm/kvpoold.sock",
@@ -58,13 +65,17 @@ def parse_args(argv: list[str] | None = None) -> tuple[ServerConfig, str]:
         help="Level of the server's log.",
     )
     args = parser.parse_args(argv)
-    config = ServerConfig(
-        address=args.address,
-        region_dir=args.region_dir,
-        pool_bytes=args.pool_bytes,
-        cache_policy=args.cache_policy,
-        cache_policy_module_path=args.cache_policy_module_path,
-    )
+    try:
+        config = ServerConfig(
+            address=args.address,
+            region_dir=args.region_dir,
+            pool_bytes=args.pool_bytes,
+            kv_bytes_per_chunk=args.kv_bytes_per_chunk,
+            cache_policy=args.cache_policy,
+            cache_policy_module_path=args.cache_policy_module_path,
+        )
+    except ValueError as e:
+        parser.error(str(e))
     return config, args.log_level
 
 

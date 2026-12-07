@@ -13,6 +13,7 @@ Run the server, on a node where it and the engines mount the host's `/dev/shm` a
 ```bash
 kvpoold \
     --pool-bytes $((64 << 30)) \
+    --kv-bytes-per-chunk <engines' chunk size> \
     --address ipc:///host-shm/kvpoold.sock \
     --region-dir /host-shm
 ```
@@ -30,7 +31,7 @@ vllm serve <model> --kv-transfer-config '{
   }}'
 ```
 
-The engine sets no pool size and no region location; both come from the server. Every flag and key is in [docs/deployment.md](docs/deployment.md).
+The engine sets no pool size and no region location; both come from the server. The server's `--kv-bytes-per-chunk` must be the engines' chunk size: an engine with another one serves without the pool, and its log names its size. Every flag and key is in [docs/deployment.md](docs/deployment.md).
 
 ## Docs
 
