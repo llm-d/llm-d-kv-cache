@@ -36,8 +36,9 @@ PROTOCOL_VERSION = 1
 # vLLM's OffloadKey: the block hash followed by the KV cache group index.
 OffloadKey = bytes
 
-LookupResult = Literal["miss", "hit", "hit_pending"]
-"""vLLM's LookupResult, by name."""
+LookupResult = Literal["miss", "hit", "hit_pending", "retry"]
+"""vLLM's LookupResult, by name. The server does not answer "retry": the engine's
+client does, for a key whose answer it does not have yet."""
 
 
 class _Message(msgspec.Struct, tag=True, kw_only=True, frozen=True, array_like=True):

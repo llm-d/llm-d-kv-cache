@@ -23,6 +23,7 @@ reconnects on its own when the server is back.
 import itertools
 import logging
 import time
+from collections import OrderedDict
 from typing import Any
 
 import msgspec
@@ -54,6 +55,13 @@ class Session:
         self._dealer.setsockopt(zmq.HEARTBEAT_IVL, HEARTBEAT_IVL_MS)
         self._dealer.setsockopt(zmq.HEARTBEAT_TIMEOUT, HEARTBEAT_TIMEOUT_MS)
         self._dealer.connect(address)
+        self._deadlines: OrderedDict[int, float] = OrderedDict()
+        """The call id of each submitted request whose reply has not been taken, and
+        when the reply is given up on, in submit order. ``take_replies`` gives up on
+        them in this order too, so a request is given up on no sooner than the
+        requests submitted before it."""
+        self._replies: dict[int, FromServer] = {}
+        """The replies that arrived for those requests, waiting for ``take_replies``."""
 
     def connected(self, timeout_ms: int = 0) -> bool:
         """Whether a pool server is connected, waiting up to ``timeout_ms`` for one."""
@@ -63,13 +71,8 @@ class Session:
         """Send a request and return its reply, or None if none arrives within ``timeout_ms``.
 
         Each request gets its own ``call_id``, so a late reply to an earlier
-        request is dropped rather than taken for this one's.
-
-        Known limitation: a call is synchronous, with one request outstanding
-        and one reply to it. A reply with another ``call_id`` is consumed and
-        discarded, so requests cannot be pipelined, and a request cannot be
-        answered in several parts, without matching replies by ``call_id`` and
-        buffering them instead.
+        request is dropped rather than taken for this one's. Replies to
+        submitted requests that arrive while this waits are kept for ``take_replies``.
         """
         call_id = next(self._call_ids)
         if not self.connected(timeout_ms):
@@ -81,9 +84,49 @@ class Session:
             if not self._dealer.poll(remaining_ms, zmq.POLLIN):
                 break
             reply = self._receive()
-            if reply is not None and reply.call_id == call_id:
+            if reply is None:
+                continue
+            if reply.call_id == call_id:
                 return reply
+            self._keep(reply)
+        self._sweep()
         return None
+
+    def submit(self, request_type: type, timeout_ms: int, **fields: Any) -> int | None:
+        """Send a request without waiting for its reply, and return its call id;
+        ``take_replies`` gives the reply. None when no server is connected, as ``call``
+        returns None at once.
+
+        ``timeout_ms`` bounds how long the reply is kept for, not whether the
+        server is alive: the request is given up on, and its reply dropped, once
+        it passes. A caller that does not take a reply costs this session nothing
+        past the deadline.
+        """
+        call_id = next(self._call_ids)
+        if not self.connected(0):
+            return None
+        if not self._send(request_type(call_id=call_id, **fields)):
+            return None
+        self._deadlines[call_id] = time.monotonic() + timeout_ms / 1000
+        return call_id
+
+    def take_replies(self) -> dict[int, FromServer | None]:
+        """Without blocking: each submitted request that is settled, by call id, to
+        its reply if it arrived or None once its deadline passed. A settled
+        request is forgotten: no call after this one returns it."""
+        self._drain()
+        settled: dict[int, FromServer | None] = dict(self._replies)
+        self._replies.clear()
+        for call_id in settled:
+            del self._deadlines[call_id]
+        now = time.monotonic()
+        while self._deadlines:
+            call_id, deadline = next(iter(self._deadlines.items()))
+            if deadline > now:
+                break
+            del self._deadlines[call_id]
+            settled[call_id] = None
+        return settled
 
     def notify(self, notice: ToServer) -> None:
         """Send a notice, which gets no reply. It is dropped while no server is connected."""
@@ -92,8 +135,33 @@ class Session:
 
     def close(self) -> None:
         """Close the connection, after up to ``LEAVE_FLUSH_MS`` for queued messages to go out."""
+        self._deadlines.clear()
+        self._replies.clear()
         self._dealer.close(linger=LEAVE_FLUSH_MS)
         self._context.term()
+
+    def _drain(self) -> None:
+        """Keep the reply to every submitted request that has arrived, without
+        blocking."""
+        while self._dealer.poll(0, zmq.POLLIN):
+            reply = self._receive()
+            if reply is not None:
+                self._keep(reply)
+
+    def _keep(self, reply: FromServer) -> None:
+        """Keep a reply to a submitted request for ``take_replies``, and drop any other: a
+        late reply to a ``call`` that timed out, or to a submitted request that
+        has been given up on."""
+        if reply.call_id in self._deadlines:
+            self._replies[reply.call_id] = reply
+
+    def _sweep(self) -> None:
+        """Give up on the submitted requests whose deadlines have passed, and drop
+        the replies that arrived for them."""
+        now = time.monotonic()
+        for call_id in [call_id for call_id, deadline in self._deadlines.items() if now >= deadline]:
+            del self._deadlines[call_id]
+            self._replies.pop(call_id, None)
 
     def _send(self, message: ToServer) -> bool:
         try:

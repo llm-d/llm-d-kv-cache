@@ -36,8 +36,10 @@ from kvpoold.api.v1 import (
     LoadSpec,
     Lookup,
     LookupOk,
+    LookupResult,
     NoSpace,
     NotCommitted,
+    OffloadKey,
     PrepareLoad,
     PrepareStore,
     Refused,
@@ -149,13 +151,14 @@ def server(address):
 def make_client(address):
     made: list[KVPooldClient] = []
 
-    def make(attach_timeout_ms: int = 2000, call_timeout_ms: int = 200) -> KVPooldClient:
+    def make(attach_timeout_ms: int = 2000, call_timeout_ms: int = 200, submit_timeout_ms: int = 5000) -> KVPooldClient:
         client = KVPooldClient(
             address,
             "engine-a",
             KV_BYTES_PER_CHUNK,
             attach_timeout_ms=attach_timeout_ms,
             call_timeout_ms=call_timeout_ms,
+            submit_timeout_ms=submit_timeout_ms,
         )
         made.append(client)
         return client
@@ -212,6 +215,15 @@ def test_an_attach_with_no_server_returns_none_once_its_timeout_ends(make_client
 # --- Loads ------------------------------------------------------------------------
 
 
+def settle(client: KVPooldClient, req_id: str, key: OffloadKey, timeout_s: float = 5.0) -> LookupResult:
+    """The key's answer once the server has given one, looking it up again as the
+    replies arrive. The caller has ended the step that batched the key."""
+    deadline = time.monotonic() + timeout_s
+    while (result := client.lookup(req_id, key)) == "retry" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return result
+
+
 def test_a_detached_client_misses_without_asking_the_server(server, make_client):
     client = make_client()
     assert client.lookup("req-1", KEY_A) == "miss"
@@ -219,8 +231,69 @@ def test_a_detached_client_misses_without_asking_the_server(server, make_client)
     assert server.sent(Lookup) == []
 
 
-def test_lookups_release_nothing_at_the_end_of_the_step(server, scheduler):
+def test_a_lookup_retries_until_its_reply_arrives(server, scheduler):
+    assert scheduler.lookup("req-1", KEY_A) == "retry"
+    [lookup] = server.of_type(Lookup)
+    assert (lookup.req_id, lookup.key) == ("req-1", KEY_A)
+    assert settle(scheduler, "req-1", KEY_A) == "hit"
+
+
+def test_a_key_is_asked_about_once_however_many_times_it_is_looked_up(server, scheduler):
+    for _ in range(5):
+        assert scheduler.lookup("req-1", KEY_A) == "retry"
+    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    for _ in range(5):
+        assert scheduler.lookup("req-1", KEY_A) == "hit"
+    scheduler.end_step()
     assert scheduler.lookup("req-1", KEY_A) == "hit"
+    assert len(server.sent(Lookup)) == 1
+
+
+def test_a_hit_pending_key_is_asked_about_again(server, scheduler):
+    server.handler = lambda m: (
+        LookupOk(call_id=m.call_id, result="hit_pending") if isinstance(m, Lookup) else serve_everything(m)
+    )
+    assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
+    server.handler = serve_everything
+    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    assert len(server.sent(Lookup)) == 2
+
+
+def test_a_finished_request_forgets_its_lookups(server, scheduler):
+    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    scheduler.request_finished("req-1")
+    assert scheduler.lookup("req-1", KEY_A) == "retry"
+    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    assert len(server.sent(Lookup)) == 2
+
+
+def test_a_reply_that_arrives_after_its_request_finished_is_dropped(server, scheduler):
+    assert scheduler.lookup("req-1", KEY_A) == "retry"
+    server.of_type(Lookup)
+    time.sleep(0.1)  # the reply is in the client's socket, not taken yet
+    scheduler.request_finished("req-1")
+    assert settle(scheduler, "req-2", KEY_B) == "hit"  # takes req-1's reply too
+    assert scheduler.lookup("req-1", KEY_A) == "retry"
+
+
+@pytest.mark.parametrize(
+    "reply", [lambda m: UnknownClient(call_id=m.call_id), lambda m: None], ids=["unknown-client", "timeout"]
+)
+def test_lookups_that_detach_together_miss(server, make_client, reply):
+    client = make_client(submit_timeout_ms=200)
+    assert client.attach(rank=None) == REGION
+    server.handler = lambda m: reply(m) if isinstance(m, Lookup) else serve_everything(m)
+    assert client.lookup("req-1", KEY_A) == "retry"
+    assert client.lookup("req-1", KEY_B) == "retry"
+    assert settle(client, "req-1", KEY_A) == "miss"
+    assert not client.attached
+    assert client.lookup("req-1", KEY_B) == "miss"
+
+
+def test_lookups_release_nothing_at_the_end_of_the_step(server, scheduler):
+    scheduler.lookup("req-1", KEY_A)
+    scheduler.end_step()
+    assert settle(scheduler, "req-1", KEY_A) == "hit"
     scheduler.end_step()
     scheduler.request_finished("req-1")
     server.of_type(RequestFinished)  # sent after any ReleaseHits, on the same socket
@@ -357,18 +430,22 @@ def test_no_transfers_send_no_notice(server, scheduler):
 
 
 @pytest.mark.parametrize(
-    "answer, call_timeout_ms",
+    "answer, submit_timeout_ms",
     [
-        (lambda m: UnknownClient(call_id=m.call_id), 200),
-        (lambda m: None, 20),  # waits out the call timeout, so a short one
+        (lambda m: UnknownClient(call_id=m.call_id), 5000),
+        (lambda m: None, 20),  # waits out the submit deadline, so a short one
     ],
     ids=["unknown client", "no answer"],
 )
-def test_a_server_that_lost_the_engine_detaches_the_client(server, make_client, answer, call_timeout_ms):
-    client = make_client(call_timeout_ms=call_timeout_ms)
+def test_a_server_that_lost_the_engine_detaches_the_client(server, make_client, answer, submit_timeout_ms):
+    client = make_client(submit_timeout_ms=submit_timeout_ms)
     assert client.attach(rank=None) == REGION
     server.handler = answer
-    assert client.lookup("req-1", KEY_A) == "miss"
+    client.lookup("req-1", KEY_A)
+    client.end_step()
+    server.of_type(Lookup)  # the request has gone out
+    # The answer is read by a later lookup, of the key or of another.
+    assert settle(client, "req-1", KEY_A) == "miss"
     assert not client.attached
 
 
@@ -384,8 +461,9 @@ def test_a_client_whose_server_is_gone_misses_and_skips_stores_without_waiting(s
 def test_a_detached_client_stays_detached_when_the_server_is_back(server, scheduler):
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
     scheduler.lookup("req-1", KEY_A)
-    server.handler = serve_everything
     scheduler.end_step()
+    assert settle(scheduler, "req-1", KEY_A) == "miss"
+    server.handler = serve_everything
     assert not scheduler.attached
     assert scheduler.lookup("req-2", KEY_A) == "miss"
     assert scheduler.prepare_store("req-2", [KEY_A], [16]) is None
@@ -395,9 +473,10 @@ def test_a_detached_client_stays_detached_when_the_server_is_back(server, schedu
 def test_a_detached_client_still_releases_the_steps_commits(server, scheduler):
     assert scheduler.commit_hits("req-1", [KEY_A])
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
-    assert scheduler.lookup("req-2", KEY_B) == "miss"
-    assert not scheduler.attached
+    scheduler.lookup("req-2", KEY_B)
     scheduler.end_step()
+    assert settle(scheduler, "req-2", KEY_B) == "miss"
+    assert not scheduler.attached
     [release] = server.of_type(ReleaseHits)
     assert release.hits == [(KEY_A, 1)]
 
@@ -411,19 +490,22 @@ def test_closing_an_attached_scheduler_sends_leave(server, scheduler):
 
 
 @pytest.mark.parametrize(
-    "answer, call_timeout_ms",
+    "answer, submit_timeout_ms",
     [
-        (lambda m: UnknownClient(call_id=m.call_id), 200),
-        (lambda m: None, 20),  # waits out the call timeout, so a short one
+        (lambda m: UnknownClient(call_id=m.call_id), 5000),
+        (lambda m: None, 20),  # waits out the submit deadline, so a short one
     ],
     ids=["unknown client", "no answer"],
 )
-def test_closing_a_detached_scheduler_still_sends_leave(server, make_client, answer, call_timeout_ms):
+def test_closing_a_detached_scheduler_still_sends_leave(server, make_client, answer, submit_timeout_ms):
     # A request that timed out may have been served anyway; Leave releases what it took.
-    client = make_client(call_timeout_ms=call_timeout_ms)
+    client = make_client(submit_timeout_ms=submit_timeout_ms)
     assert client.attach(rank=None) == REGION
     server.handler = answer
     client.lookup("req-1", KEY_A)
+    client.end_step()
+    server.of_type(Lookup)  # the request has gone out
+    settle(client, "req-1", KEY_A)
     assert not client.attached
 
     client.close()
