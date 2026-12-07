@@ -21,7 +21,7 @@ dev = ["pytest>=8.0", "ruff"]
 [project.scripts]
 kvpoold = "kvpoold.server.cli:main"
 
-# Resolve spec_name = "PoolOffloadingSpec" without a spec_module_path, as
+# Resolve spec_name = "KVPooldOffloadingSpec" without a spec_module_path, as
 # vLLM's own specs are resolved.
 [project.entry-points."vllm.general_plugins"]
 kvpoold = "kvpoold.adapters.vllm.plugin:register"

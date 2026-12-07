@@ -21,13 +21,15 @@ translates its engine's calls into them. Every engine process makes a client:
   closes the client. It needs no connection after that.
 - The scheduler attaches with no rank and keeps the client for the engine's
   lifetime. Each call that reads or changes the pool's records goes to the
-  server: ``lookup``, ``prepare_load`` and ``prepare_store`` wait for a reply;
-  the other calls are notices.
+  server: ``lookup``, ``commit_hits``, ``prepare_load`` and ``prepare_store``
+  wait for a reply; the other calls are notices.
 
-Pins: the server pins every hit, so no other engine evicts it before this engine
-loads it. ``prepare_load`` keeps the pin for the copy and ``complete_load``
-releases it. The client counts the hits of each step, takes off the keys it
-loads, and releases the rest at ``end_step``.
+Pins: a lookup pins nothing. ``commit_hits`` pins every key a request will load,
+or none, so no other engine evicts them before this engine loads them.
+``prepare_load`` keeps the pin for the copy, and the load's entry in
+``complete_transfers`` releases it. The client counts each request's committed
+keys, takes off the keys it loads, and releases the rest at ``end_step``, or at
+once when the request commits again.
 
 When the server does not answer or has forgotten this engine, the scheduler's
 client is detached for good: every lookup misses and every store is skipped.
@@ -35,14 +37,16 @@ client is detached for good: every lookup misses and every store is skipped.
 
 import logging
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from kvpoold.api.v1 import (
     PROTOCOL_VERSION,
     Attach,
     AttachOk,
-    CompleteLoad,
-    CompleteStore,
+    CommitHits,
+    Committed,
+    CompletedTransfer,
+    CompleteTransfers,
     FromServer,
     Leave,
     LoadSpec,
@@ -92,8 +96,12 @@ class KVPooldClient:
         self._session = Session(address)
         self._attached = False
         """Whether this is a scheduler's client, attached to the server now."""
-        self._unloaded_hits: Counter[OffloadKey] = Counter()
-        """This step's hits not yet loaded: the pins to release at the step's end."""
+        self._must_leave = False
+        """Whether this is a scheduler's client whose attach was accepted, so it
+        sends ``Leave`` on close even after it detached."""
+        self._commits: dict[str, Counter[OffloadKey]] = {}
+        """Each request's committed keys this step that are not loaded yet: the
+        pins to release at the step's end."""
 
     @property
     def attached(self) -> bool:
@@ -112,7 +120,7 @@ class KVPooldClient:
             kv_bytes_per_chunk=self.kv_bytes_per_chunk,
         )
         if isinstance(reply, AttachOk):
-            self._attached = rank is None
+            self._attached = self._must_leave = rank is None
             return reply.region
         if reply is None:
             warn_without_pool(f"no answer from {self.address} within {self._attach_timeout_ms} ms")
@@ -125,40 +133,62 @@ class KVPooldClient:
     # --- Loads ------------------------------------------------------------------
 
     def lookup(self, req_id: str, key: OffloadKey) -> LookupResult:
-        """One key of one request. A hit is pinned until it is loaded or the step ends."""
+        """One key of one request. It pins nothing."""
         if not self._attached:
             return "miss"
         reply = self._call(Lookup, req_id=req_id, key=key)
         if not isinstance(reply, LookupOk):
             return "miss"
-        if reply.result == "hit":
-            self._unloaded_hits[key] += 1
         return reply.result
 
+    def commit_hits(self, req_id: str, keys: Sequence[OffloadKey]) -> bool:
+        """Pin every key the request will load, and return whether they were
+        pinned. False when a key is no longer readable, when ``keys`` is empty,
+        or when the client is detached.
+
+        The request's earlier commit in this step, if any, is released, after the
+        new one is pinned so a key in both stays pinned throughout."""
+        keys = list(keys)
+        replaced = self._commits.pop(req_id, None)
+        committed = False
+        if keys and self._attached:
+            reply = self._call(CommitHits, req_id=req_id, keys=keys)
+            if isinstance(reply, Committed):
+                self._commits[req_id] = Counter(keys)
+                committed = True
+        if replaced is not None:
+            self._release([replaced])
+        return committed
+
     def prepare_load(self, req_id: str, keys: Sequence[OffloadKey], positions: Sequence[int | None]) -> list[int]:
-        """The chunk ids of keys this step got as hits, in the same order.
+        """The chunk ids of keys the request committed to this step, in the same order.
 
         Raises ``RuntimeError`` when the server does not prepare the load. The
-        lookups' pins hold the chunks, so the chunk ids cannot have changed, but
+        commit's pins hold the chunks, so the chunk ids cannot have changed, but
         the client keeps no copy of them, and an engine that cannot fail a load
         cannot go on correctly: it would compute on KV that was never loaded.
         """
         keys = list(keys)
+        committed = self._commits.get(req_id, Counter())
         for key in keys:
-            assert self._unloaded_hits[key] > 0, f"{key!r} was not a hit of this step"
-            self._unloaded_hits[key] -= 1
+            assert committed[key] > 0, f"{key!r} was not committed by {req_id} this step"
+            committed[key] -= 1
         reply = self._call(PrepareLoad, req_id=req_id, keys=keys, positions=list(positions))
         if not isinstance(reply, LoadSpec):
             raise RuntimeError(f"the pool server did not prepare the load: {reply!r}")
         return reply.chunk_ids
 
-    def complete_load(self, keys: Sequence[OffloadKey]) -> None:
-        self._session.notify(CompleteLoad(keys=list(keys)))
-
     def end_step(self) -> None:
-        """Release the step's hits that were not loaded. The step's last call."""
-        hits = [(key, count) for key, count in self._unloaded_hits.items() if count > 0]
-        self._unloaded_hits.clear()
+        """Release the step's committed keys that were not loaded. The step's last call."""
+        commits, self._commits = list(self._commits.values()), {}
+        self._release(commits)
+
+    def _release(self, commits: Iterable[Counter[OffloadKey]]) -> None:
+        """Release the pins the commits still hold, in one notice."""
+        total: Counter[OffloadKey] = Counter()
+        for commit in commits:
+            total.update(commit)
+        hits = [(key, count) for key, count in total.items() if count > 0]
         if hits:
             self._session.notify(ReleaseHits(hits=hits))
 
@@ -166,20 +196,25 @@ class KVPooldClient:
 
     def prepare_store(
         self, req_id: str, keys: Sequence[OffloadKey], positions: Sequence[int | None]
-    ) -> tuple[list[OffloadKey], list[int]] | None:
-        """The keys to store and their chunk ids, in the same order; None when the
-        store is skipped: the pool has no space, or the client is detached."""
+    ) -> StoreSpec | None:
+        """The keys to store, their chunk ids and the keys to offer again; None
+        when the store is skipped: the pool has no space, or the client is
+        detached."""
         if not self._attached:
             return None
         reply = self._call(PrepareStore, req_id=req_id, keys=list(keys), positions=list(positions))
         if isinstance(reply, StoreSpec):
-            return reply.keys_to_store, reply.chunk_ids
+            return reply
         if not isinstance(reply, NoSpace):
             logger.warning("Skipped a store: the pool server answered %r", reply)
         return None
 
-    def complete_store(self, keys: Sequence[OffloadKey], success: bool) -> None:
-        self._session.notify(CompleteStore(keys=list(keys), success=success))
+    # --- Completions -------------------------------------------------------------
+
+    def complete_transfers(self, transfers: Sequence[CompletedTransfer]) -> None:
+        """The jobs the engine's workers finished, in one notice. An empty list sends nothing."""
+        if transfers:
+            self._session.notify(CompleteTransfers(transfers=list(transfers)))
 
     # --- Requests and lifetime ----------------------------------------------------
 
@@ -187,13 +222,17 @@ class KVPooldClient:
         self._session.notify(RequestFinished(req_id=req_id))
 
     def close(self) -> None:
-        """Close the connection. An attached scheduler's client first sends
-        ``Leave``, which releases the engine's pins and fails its in-flight stores,
-        so it must be closed only once no copy is running. A GPU worker's client
-        sends nothing: its ``Leave`` would release the whole engine's pins."""
-        if self._attached:
+        """Close the connection. A scheduler's client whose attach was accepted
+        first sends ``Leave``, which releases the engine's pins and fails its
+        in-flight stores, so it must be closed only once no copy is running.
+
+        It sends ``Leave`` even after it detached: a request that timed out may
+        still have been served, leaving a pin or a write the client never
+        counted, and ``Leave`` releases those too. A GPU worker's client sends
+        nothing: its ``Leave`` would release the whole engine's pins."""
+        if self._must_leave:
             self._session.notify(Leave())
-            self._attached = False
+            self._attached = self._must_leave = False
         self._session.close()
 
     # --- Talking to the server ---------------------------------------------------

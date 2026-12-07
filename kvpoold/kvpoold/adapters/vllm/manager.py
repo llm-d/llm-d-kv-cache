@@ -12,43 +12,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``PoolOffloadingManager``: the engine's offloading manager, over a ``KVPooldClient`` of the pool server.
+"""``KVPooldOffloadingManager``: the engine's offloading manager, over a ``KVPooldClient`` of the pool server.
 
 vLLM's ``OffloadingConnector`` calls it as it calls ``CPUOffloadingManager``. It
 keeps no records of the pool: it translates each call into the ``KVPooldClient``'s
 terms (request ids, positions, chunk ids) and the reply back into vLLM's types.
-Pins, the step's hits, and serving without the pool while the server is away
+Pins, the step's commits, and serving without the pool while the server is away
 are the client's (see ``kvpoold.client.client``).
 
-The pool publishes no KV events (For this phase), so ``take_events`` yields none.
+The pool publishes no KV events and the manager collects no stats, so every
+``StepResult`` carries none.
 """
 
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
-    OffloadingEvent,
     OffloadingManager,
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StepEndContext,
+    StepResult,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingInfo
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
+from kvpoold.api.v1 import CompletedTransfer
+
 if TYPE_CHECKING:
-    from kvpoold.adapters.vllm.spec import PoolOffloadingSpec
+    from kvpoold.adapters.vllm.spec import KVPooldOffloadingSpec
 
 _LOOKUP_RESULTS = {"miss": LookupResult.MISS, "hit": LookupResult.HIT, "hit_pending": LookupResult.HIT_PENDING}
 
 
-class PoolOffloadingManager(OffloadingManager):
-    def __init__(self, spec: "PoolOffloadingSpec") -> None:
+class KVPooldOffloadingManager(OffloadingManager):
+    def __init__(self, spec: "KVPooldOffloadingSpec") -> None:
         self._spec = spec
         self.client = spec.make_client()
         self._region = self.client.attach(rank=None)
@@ -59,9 +64,17 @@ class PoolOffloadingManager(OffloadingManager):
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         return _LOOKUP_RESULTS[self.client.lookup(req_context.req_id, key)]
 
-    def get_load_source(self, key: OffloadKey, req_context: ReqContext) -> CacheHitSource:
+    def commit_hits(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        # The server pins every key, or none when one is no longer readable: then
+        # vLLM computes the tokens instead. The pins last until the keys are
+        # loaded, the request commits again (an empty commit releases them), or
+        # the step ends.
+        if not self.client.commit_hits(req_context.req_id, list(keys)):
+            return None
         # The pool is host shared memory.
-        return CacheHitSource.HOST
+        return dict.fromkeys(keys, CacheHitSource.HOST)
 
     def prepare_load(self, keys: Collection[OffloadKey], req_context: ReqContext) -> LoadStoreSpec:
         # vLLM cannot fail a load here, so the client raises when the server does
@@ -69,40 +82,44 @@ class PoolOffloadingManager(OffloadingManager):
         keys = list(keys)
         return CPULoadStoreSpec(self.client.prepare_load(req_context.req_id, keys, _positions(keys, req_context)))
 
-    def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
-        self.client.complete_load(list(keys))
-
-    def on_schedule_end(self, context: ScheduleEndContext) -> None:
-        # The step's last manager call.
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
+        # The last manager call of schedule().
         self.client.end_step()
+        # The pool has no work of its own that needs the engine to keep stepping.
+        return False
 
     # --- Stores -----------------------------------------------------------------
 
-    # vLLM versions with a StoreTrigger pass ``trigger`` to both store calls: whether
-    # the store comes after the chunk was computed or before a state block is reused.
-    # The server stores either kind the same way, so the manager ignores it. Other
-    # versions pass none, hence the default.
-
     def prepare_store(
-        self, keys: Collection[OffloadKey], req_context: ReqContext, *, trigger: object = None
+        self, keys: Collection[OffloadKey], req_context: ReqContext, *, trigger: StoreTrigger
     ) -> PrepareStoreOutput | None:
+        # ``trigger`` says whether the store comes after the chunk was computed or
+        # before a state block is reused. The server stores either kind the same
+        # way, so the manager does not send it.
         keys = list(keys)
-        stored = self.client.prepare_store(req_context.req_id, keys, _positions(keys, req_context))
-        if stored is None:
+        spec = self.client.prepare_store(req_context.req_id, keys, _positions(keys, req_context))
+        if spec is None:
             return None
-        keys_to_store, chunk_ids = stored
         return PrepareStoreOutput(
-            keys_to_store=keys_to_store,
-            store_spec=CPULoadStoreSpec(chunk_ids),
+            keys_to_store=spec.keys_to_store,
+            store_spec=CPULoadStoreSpec(spec.chunk_ids),
             # The server evicts for the whole node, and the connector does not
             # read this list.
             evicted_keys=[],
+            keys_to_retry=spec.keys_to_retry,
         )
 
-    def complete_store(
-        self, keys: Collection[OffloadKey], req_context: ReqContext, success: bool = True, *, trigger: object = None
-    ) -> None:
-        self.client.complete_store(keys, success)
+    # --- Completions --------------------------------------------------------------
+
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        """Send the step's finished loads and stores to the server in one notice."""
+        self.client.complete_transfers(
+            [
+                CompletedTransfer(keys=list(t.keys), store=t.trigger is not None, success=t.success)
+                for t in context.transfers
+            ]
+        )
+        return StepResult()
 
     # --- Requests and lifetime ----------------------------------------------------
 
@@ -126,11 +143,6 @@ class PoolOffloadingManager(OffloadingManager):
             self._spec.config, self._region.num_chunks, self._region.kv_bytes_per_chunk
         )
         return [info.as_config_info()]
-
-    def take_events(self) -> Iterable[OffloadingEvent]:
-        # The pool publishes no KV events, so the connector's tracker has none to
-        # translate.
-        return ()
 
 
 def _positions(keys: list[OffloadKey], req_context: ReqContext) -> list[int | None]:

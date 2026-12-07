@@ -18,11 +18,14 @@ An `OffloadKey` is vLLM's: the block hash followed by the KV cache group index, 
 | Message | Fields | Reply |
 |---|---|---|
 | `Attach` | `version`, `client_id` (vLLM's engine id), `rank` (the GPU worker's rank; None for the scheduler), `kv_bytes_per_chunk` (the bytes of one chunk for the whole engine) | `AttachOk(region)` |
-| `Lookup` | `req_id`, `key` | `LookupOk(result)`: `miss`, `hit` or `hit_pending`. A `hit` is pinned for the engine. |
-| `PrepareLoad` | `req_id`, `keys`, `positions` | `LoadSpec(chunk_ids)`, in order; each key's pin carries its load. |
-| `PrepareStore` | `req_id`, `keys`, `positions` | `StoreSpec(keys_to_store, chunk_ids)`, in order; or `NoSpace` when the pool cannot evict enough. |
+| `Lookup` | `req_id`, `key` | `LookupOk(result)`: `miss`, `hit` or `hit_pending`. It pins nothing. |
+| `CommitHits` | `req_id`, `keys` (every key the request's load will read) | `Committed` when every key is readable: each is pinned for the engine, and no access is recorded yet. `NotCommitted` when one is not, for example because it was evicted since its lookup: nothing is pinned, and the engine computes the tokens instead. |
+| `PrepareLoad` | `req_id`, `keys`, `positions` | `LoadSpec(chunk_ids)`, in order; the ids are the ones `CommitHits` resolved, since its pins kept those chunks. |
+| `PrepareStore` | `req_id`, `keys`, `positions` | `StoreSpec(keys_to_store, chunk_ids, keys_to_retry)`: the keys to store and their chunk ids, in order, and the keys to offer again in a later step; or `NoSpace` when the pool cannot evict enough. |
 
 `positions` gives each key's end-token position in the request, or None; vLLM's cache policies order a request's keys by it.
+
+When the offered keys do not all fit, the pool stores the ones that do, lowest positions first, and evicts every idle chunk of every engine to make room. `keys_to_retry` is vLLM's: within a KV cache group, the offered keys from the first one that did not fit on, including keys that are already stored.
 
 A request can instead be answered with:
 
@@ -35,10 +38,9 @@ A message that does not decode is dropped, and so is a notice from a connection 
 
 | Message | Fields | Effect |
 |---|---|---|
-| `CompleteLoad` | `keys` | The loads are done; their pins are released. |
-| `CompleteStore` | `keys`, `success` | The stores are done. On success the chunks become readable; on failure they are dropped. Keys not handed to this engine are ignored. |
+| `CompleteTransfers` | `transfers`: `(keys, store, success)` per job, in the order the GPU workers reported them | The finished jobs. A load's pins are released, whether it succeeded or not. A store's chunks become readable on success and are dropped on failure; keys not handed to this engine are ignored. |
 | `RequestFinished` | `req_id` | vLLM's `on_request_finished`: the cache policy applies the request's accesses. |
-| `ReleaseHits` | `hits`: `(key, count)` pairs | The step's hits that were not loaded; up to `count` pins on each key are released. |
+| `ReleaseHits` | `hits`: `(key, count)` pairs | Committed keys that will not be loaded: at the end of a step, the step's committed keys that were not loaded, and at once, those of a commit the engine replaced or dropped. Up to `count` pins on each key are released. |
 | `Leave` | | The engine is stopping and its copies have finished. Its requests finish, its pins are released, its writes fail, and the server forgets it. |
 
 ## Attach
@@ -47,9 +49,10 @@ The first `Attach` with a rank creates the pool from its `kv_bytes_per_chunk`, a
 
 - an `Attach` of another protocol version;
 - a scheduler's `Attach` before any GPU worker has attached;
-- an `Attach` when the pool cannot be created: the pool holds no chunk of `kv_bytes_per_chunk` bytes, the cache policy fails to start, or the region's files cannot be created. Nothing is created, and the next worker's `Attach` tries again.
+- an `Attach` when the pool cannot be created: the pool holds no chunk of `kv_bytes_per_chunk` bytes, the cache policy fails to start, or the region's files cannot be created. Nothing is created, and the next worker's `Attach` tries again;
+- an `Attach` whose `kv_bytes_per_chunk` differs from the region's, since every engine copies with the chunk size it sends.
 
-Every other `Attach` is answered with the region, whatever its `kv_bytes_per_chunk`.
+Every other `Attach` is answered with the region.
 
 `ShmFileRegion`, the region in `AttachOk`, is a msgpack map with a `type` entry holding `ShmFileRegion`, and `region_id`, `num_chunks`, `kv_bytes_per_chunk` and `segments`: one `(path, offset, length)` per segment file, in region order.
 
@@ -59,14 +62,16 @@ At start, each GPU worker sends `Attach` with its rank, maps the region from the
 
 ```
 engine                                   server
-  Lookup(req, key) ─────────────────────▶  pins a hit
+  Lookup(req, key) ─────────────────────▶  pins nothing
   ◀──────────────────────────────── LookupOk(hit)
-  PrepareLoad(req, hit keys) ───────────▶  pins carry the loads; records the access
+  CommitHits(req, keys to load) ────────▶  pins every key, or none
+  ◀──────────────────────────────── Committed
+  PrepareLoad(req, keys) ───────────────▶  the commit's chunk ids
   ◀──────────────────────────────── LoadSpec(chunk ids)
   PrepareStore(req, keys) ──────────────▶  allocates, evicting if needed
   ◀──────────────────────────────── StoreSpec(keys to store, chunk ids)
   RequestFinished(req) ─────────────────▶  for each request finished since the last step
-  ReleaseHits(unloaded hits) ───────────▶  releases their pins      (end of step)
+  ReleaseHits(unloaded commits) ────────▶  releases their pins      (end of step)
 ```
 
-A later step, once the GPU workers' copies are done, sends `CompleteLoad(keys)` and `CompleteStore(keys, success)`. At shutdown, after its workers have stopped, the scheduler sends `Leave`.
+Once the GPU workers report finished copies, the scheduler sends them in one `CompleteTransfers`, at most one per step; a step with none sends nothing. At shutdown, after its workers have stopped, the scheduler sends `Leave`.

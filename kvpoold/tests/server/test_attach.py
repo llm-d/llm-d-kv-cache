@@ -19,6 +19,8 @@ import mmap
 import os
 import stat
 
+import pytest
+
 from kvpoold.api.v1 import AttachOk, Lookup, Refused, ShmFileRegion, UnknownClient
 from kvpoold.server.region import REGION_FILE_NAME
 
@@ -46,6 +48,18 @@ def test_the_first_workers_chunk_size_sets_the_regions_chunk_size(engine_process
     reply = engine_process().attach("engine-a", rank=0, kv_bytes_per_chunk=KV_BYTES_PER_CHUNK // 2)
     assert reply.region.kv_bytes_per_chunk == KV_BYTES_PER_CHUNK // 2
     assert reply.region.num_chunks == 2 * POOL_CHUNKS
+
+
+@pytest.mark.parametrize("rank", [0, None])
+def test_an_attach_of_another_chunk_size_is_refused(engine_process, rank):
+    first = engine_process().attach("engine-a", rank=0)
+    other = engine_process().attach("engine-b", rank, kv_bytes_per_chunk=KV_BYTES_PER_CHUNK // 2)
+    assert isinstance(other, Refused)
+
+    # The pool keeps the layout the first worker fixed.
+    accepted = engine_process().attach("engine-b", rank)
+    assert isinstance(accepted, AttachOk)
+    assert accepted.region == first.region
 
 
 def test_a_pool_that_holds_no_chunk_is_refused(engine_process):

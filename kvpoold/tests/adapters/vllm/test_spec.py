@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PoolOffloadingSpec against a running pool server."""
+"""KVPooldOffloadingSpec against a running pool server."""
 
 import os
 
@@ -20,12 +20,12 @@ import pytest
 from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
-from kvpoold.adapters.vllm.spec import DisabledWorker, PoolOffloadingSpec
+from kvpoold.adapters.vllm.spec import DisabledWorker, KVPooldOffloadingSpec
 
 from .conftest import KV_BYTES_PER_BLOCK, POOL_CHUNKS, kv_caches, offloading_config
 
 
-def attach(spec: PoolOffloadingSpec, rank: int | None = 0):
+def attach(spec: KVPooldOffloadingSpec, rank: int | None = 0):
     client = spec.make_client()
     try:
         return client.attach(rank)
@@ -51,7 +51,7 @@ def test_a_worker_maps_the_servers_region_and_runs_vllms_worker_on_it(make_spec)
 
 def test_a_worker_that_cannot_reach_the_server_serves_without_the_pool(tmp_path):
     config = offloading_config(kvpoold_address=f"ipc://{tmp_path}/no-server.sock", attach_timeout_ms=10)
-    spec = PoolOffloadingSpec(config)
+    spec = KVPooldOffloadingSpec(config)
     assert isinstance(spec.create_worker(kv_caches()), DisabledWorker)
 
 

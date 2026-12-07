@@ -18,7 +18,10 @@ from collections.abc import Callable
 
 from kvpoold.api.v1 import (
     AttachOk,
-    CompleteStore,
+    CommitHits,
+    Committed,
+    CompletedTransfer,
+    CompleteTransfers,
     Lookup,
     PrepareStore,
     StoreSpec,
@@ -62,7 +65,7 @@ def store(process: FakeEngineProcess, req_id: str, ids: list[int]) -> StoreSpec:
     """Store the keys and send their completion."""
     reply = process.call(PrepareStore, req_id=req_id, keys=[key(i) for i in ids], positions=[None] * len(ids))
     assert isinstance(reply, StoreSpec)
-    process.send(CompleteStore(keys=reply.keys_to_store, success=True))
+    process.send(CompleteTransfers(transfers=[CompletedTransfer(keys=reply.keys_to_store, store=True, success=True)]))
     # So another engine's lookup that follows sees the chunk as stored, not pending.
     barrier(process)
     return reply
@@ -70,3 +73,8 @@ def store(process: FakeEngineProcess, req_id: str, ids: list[int]) -> StoreSpec:
 
 def lookup(process: FakeEngineProcess, req_id: str, i: int) -> str:
     return process.call(Lookup, req_id=req_id, key=key(i)).result
+
+
+def commit(process: FakeEngineProcess, req_id: str, ids: list[int]) -> bool:
+    """Commit the request to loading the keys; whether the server pinned them."""
+    return isinstance(process.call(CommitHits, req_id=req_id, keys=[key(i) for i in ids]), Committed)

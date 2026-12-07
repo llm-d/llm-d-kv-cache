@@ -25,8 +25,8 @@ from vllm.v1.kv_offload.config import (
     OffloadingParallelConfig,
 )
 
-from kvpoold.adapters.vllm.manager import PoolOffloadingManager
-from kvpoold.adapters.vllm.spec import PoolOffloadingSpec
+from kvpoold.adapters.vllm.manager import KVPooldOffloadingManager
+from kvpoold.adapters.vllm.spec import KVPooldOffloadingSpec
 
 from ...server.conftest import server_config
 from ...server.helpers import BARRIER_KEY
@@ -64,6 +64,7 @@ def offloading_config(
         parallel=OffloadingParallelConfig(
             rank=0,
             world_size=tp_size,
+            local_world_size=tp_size,
             tp_size=tp_size,
             pp_size=1,
             pcp_size=1,
@@ -106,7 +107,7 @@ def read_stats(running_tier):
     """Reads the pool's counters and an engine's pins and writes from the server's
     records, once the server has handled everything the engine's manager sent."""
 
-    def read(manager: PoolOffloadingManager) -> dict[str, int]:
+    def read(manager: KVPooldOffloadingManager) -> dict[str, int]:
         # A reply on the manager's socket means the server handled the earlier notices.
         barrier(manager)
         pool = running_tier.server.pool
@@ -115,7 +116,7 @@ def read_stats(running_tier):
     return read
 
 
-def barrier(manager: PoolOffloadingManager) -> None:
+def barrier(manager: KVPooldOffloadingManager) -> None:
     """Return once the server has handled everything the manager sent before: a
     request on the manager's socket, and its reply."""
     manager.client.lookup("barrier", BARRIER_KEY)
@@ -125,8 +126,8 @@ def barrier(manager: PoolOffloadingManager) -> None:
 def make_spec(tier):
     """Builds specs aimed at the running server."""
 
-    def make(**overrides) -> PoolOffloadingSpec:
-        return PoolOffloadingSpec(offloading_config(kvpoold_address=tier, **overrides))
+    def make(**overrides) -> KVPooldOffloadingSpec:
+        return KVPooldOffloadingSpec(offloading_config(kvpoold_address=tier, **overrides))
 
     return make
 
@@ -136,7 +137,7 @@ def engine(make_spec):
     """Starts an engine as vLLM does, its worker before its scheduler; returns its manager."""
     started = []
 
-    def start(engine_id: str = "engine-a", **overrides) -> PoolOffloadingManager:
+    def start(engine_id: str = "engine-a", **overrides) -> KVPooldOffloadingManager:
         spec = make_spec(engine_id=engine_id, **overrides)
         started.append(spec.create_worker(kv_caches()))
         manager = spec.get_manager()

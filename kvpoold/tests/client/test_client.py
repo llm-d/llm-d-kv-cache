@@ -27,14 +27,17 @@ from kvpoold.api.v1 import (
     PROTOCOL_VERSION,
     Attach,
     AttachOk,
-    CompleteLoad,
-    CompleteStore,
+    CommitHits,
+    Committed,
+    CompletedTransfer,
+    CompleteTransfers,
     FromServer,
     Leave,
     LoadSpec,
     Lookup,
     LookupOk,
     NoSpace,
+    NotCommitted,
     PrepareLoad,
     PrepareStore,
     Refused,
@@ -57,17 +60,23 @@ KEY_B = b"b" * 36
 
 
 def serve_everything(message: Request) -> FromServer:
-    """A server that accepts every attach, hits every lookup and stores every key."""
+    """A server that accepts every attach, hits every lookup, commits every commit
+    and stores every key."""
     match message:
         case Attach():
             return AttachOk(call_id=message.call_id, region=REGION)
         case Lookup():
             return LookupOk(call_id=message.call_id, result="hit")
+        case CommitHits():
+            return Committed(call_id=message.call_id)
         case PrepareLoad():
             return LoadSpec(call_id=message.call_id, chunk_ids=list(range(len(message.keys))))
         case PrepareStore():
             return StoreSpec(
-                call_id=message.call_id, keys_to_store=message.keys, chunk_ids=list(range(len(message.keys)))
+                call_id=message.call_id,
+                keys_to_store=message.keys,
+                chunk_ids=list(range(len(message.keys))),
+                keys_to_retry=[],
             )
     raise AssertionError(f"unexpected {message!r}")
 
@@ -210,40 +219,92 @@ def test_a_detached_client_misses_without_asking_the_server(server, make_client)
     assert server.sent(Lookup) == []
 
 
-def test_hits_not_loaded_are_released_at_the_end_of_the_step(server, scheduler):
+def test_lookups_release_nothing_at_the_end_of_the_step(server, scheduler):
     assert scheduler.lookup("req-1", KEY_A) == "hit"
-    assert scheduler.lookup("req-2", KEY_A) == "hit"
-    assert scheduler.lookup("req-1", KEY_B) == "hit"
+    scheduler.end_step()
+    scheduler.request_finished("req-1")
+    server.of_type(RequestFinished)  # sent after any ReleaseHits, on the same socket
+    assert server.sent(ReleaseHits) == []
+
+
+def test_committed_keys_not_loaded_are_released_at_the_end_of_the_step(server, scheduler):
+    assert scheduler.commit_hits("req-1", [KEY_A, KEY_B])
+    assert scheduler.commit_hits("req-2", [KEY_A])
     assert scheduler.prepare_load("req-1", [KEY_B], [16]) == [0]
     scheduler.end_step()
     [release] = server.of_type(ReleaseHits)
     assert release.hits == [(KEY_A, 2)]
 
 
-def test_a_step_with_every_hit_loaded_releases_nothing(server, scheduler):
-    scheduler.lookup("req-1", KEY_A)
+def test_a_step_with_every_committed_key_loaded_releases_nothing(server, scheduler):
+    scheduler.commit_hits("req-1", [KEY_A])
     scheduler.prepare_load("req-1", [KEY_A], [None])
     scheduler.end_step()
-    scheduler.complete_load([KEY_A])
-    server.of_type(CompleteLoad)  # sent after any ReleaseHits, on the same socket
+    scheduler.complete_transfers([CompletedTransfer(keys=[KEY_A], store=False, success=True)])
+    server.of_type(CompleteTransfers)  # sent after any ReleaseHits, on the same socket
     assert server.sent(ReleaseHits) == []
 
 
-def test_a_load_of_a_key_that_was_not_a_hit_this_step_is_a_bug(scheduler):
-    with pytest.raises(AssertionError, match="not a hit of this step"):
+def test_a_commit_sends_the_request_and_its_keys(server, scheduler):
+    scheduler.commit_hits("req-1", [KEY_A, KEY_B])
+    [commit] = server.of_type(CommitHits)
+    assert (commit.req_id, commit.keys) == ("req-1", [KEY_A, KEY_B])
+
+
+def test_a_commit_the_server_does_not_pin_pins_nothing(server, scheduler):
+    server.handler = lambda m: NotCommitted(call_id=m.call_id)
+    assert not scheduler.commit_hits("req-1", [KEY_A])
+    assert scheduler.attached
+    with pytest.raises(AssertionError, match="was not committed"):
+        scheduler.prepare_load("req-1", [KEY_A], [None])
+
+
+def test_an_empty_commit_releases_the_requests_commit_at_once(server, scheduler):
+    scheduler.commit_hits("req-1", [KEY_A])
+    assert not scheduler.commit_hits("req-1", [])
+    [release] = server.of_type(ReleaseHits)
+    assert release.hits == [(KEY_A, 1)]
+    assert len(server.sent(CommitHits)) == 1  # the empty one is not sent
+
+    scheduler.end_step()
+    scheduler.request_finished("req-1")
+    server.of_type(RequestFinished)
+    assert len(server.sent(ReleaseHits)) == 1
+
+
+def test_a_new_commit_releases_the_earlier_one_after_pinning(server, scheduler):
+    scheduler.commit_hits("req-1", [KEY_A])
+    scheduler.commit_hits("req-1", [KEY_A, KEY_B])
+    [release] = server.of_type(ReleaseHits)
+    assert release.hits == [(KEY_A, 1)]
+    # The second commit reached the server before the release, so KEY_A stayed pinned.
+    order = [type(m) for m in server.received if isinstance(m, CommitHits | ReleaseHits)]
+    assert order == [CommitHits, CommitHits, ReleaseHits]
+
+
+def test_a_detached_client_commits_nothing(server, make_client):
+    client = make_client()
+    assert not client.commit_hits("req-1", [KEY_A])
+    client.attach(rank=0)  # a round trip on the same socket, after the commit would have gone out
+    assert server.sent(CommitHits) == []
+
+
+def test_a_load_of_a_key_the_request_did_not_commit_is_a_bug(scheduler):
+    scheduler.lookup("req-1", KEY_A)  # a lookup is not a commit
+    scheduler.commit_hits("req-2", [KEY_A])  # nor is another request's commit
+    with pytest.raises(AssertionError, match="was not committed by req-1"):
         scheduler.prepare_load("req-1", [KEY_A], [None])
 
 
 def test_a_load_the_server_does_not_prepare_raises(server, scheduler):
-    scheduler.lookup("req-1", KEY_A)
+    scheduler.commit_hits("req-1", [KEY_A])
     server.handler = lambda m: Refused(call_id=m.call_id, reason="not pinned")
     with pytest.raises(RuntimeError, match="did not prepare the load"):
         scheduler.prepare_load("req-1", [KEY_A], [None])
 
 
 def test_prepare_load_sends_the_keys_with_their_positions(server, scheduler):
-    scheduler.lookup("req-1", KEY_A)
-    scheduler.lookup("req-1", KEY_B)
+    scheduler.commit_hits("req-1", [KEY_A, KEY_B])
     scheduler.prepare_load("req-1", [KEY_A, KEY_B], [16, None])
     [load] = server.of_type(PrepareLoad)
     assert (load.req_id, load.keys, load.positions) == ("req-1", [KEY_A, KEY_B], [16, None])
@@ -252,8 +313,11 @@ def test_prepare_load_sends_the_keys_with_their_positions(server, scheduler):
 # --- Stores -----------------------------------------------------------------------
 
 
-def test_prepare_store_returns_the_keys_to_store_and_their_chunks(scheduler):
-    assert scheduler.prepare_store("req-1", [KEY_A, KEY_B], [16, 32]) == ([KEY_A, KEY_B], [0, 1])
+def test_prepare_store_returns_the_keys_to_store_their_chunks_and_the_keys_to_retry(server, scheduler):
+    server.handler = lambda m: StoreSpec(call_id=m.call_id, keys_to_store=[KEY_A], chunk_ids=[3], keys_to_retry=[KEY_B])
+    spec = scheduler.prepare_store("req-1", [KEY_A, KEY_B], [16, 32])
+    assert spec is not None
+    assert (spec.keys_to_store, spec.chunk_ids, spec.keys_to_retry) == ([KEY_A], [3], [KEY_B])
 
 
 def test_a_store_without_space_is_skipped(server, scheduler):
@@ -269,13 +333,24 @@ def test_a_detached_client_skips_every_store(server, make_client):
     assert server.sent(PrepareStore) == []
 
 
-def test_complete_store_and_request_finished_are_notices(server, scheduler):
-    scheduler.complete_store([KEY_A], success=False)
+def test_a_steps_transfers_go_in_one_notice_in_order(server, scheduler):
+    transfers = [
+        CompletedTransfer(keys=[KEY_A], store=True, success=False),
+        CompletedTransfer(keys=[KEY_B], store=False, success=True),
+    ]
+    scheduler.complete_transfers(transfers)
     scheduler.request_finished("req-1")
-    [store] = server.of_type(CompleteStore)
-    assert (store.keys, store.success) == ([KEY_A], False)
+    [notice] = server.of_type(CompleteTransfers)
+    assert notice.transfers == transfers
     [finished] = server.of_type(RequestFinished)
     assert finished.req_id == "req-1"
+
+
+def test_no_transfers_send_no_notice(server, scheduler):
+    scheduler.complete_transfers([])
+    scheduler.request_finished("req-1")
+    server.of_type(RequestFinished)  # sent after any CompleteTransfers, on the same socket
+    assert server.sent(CompleteTransfers) == []
 
 
 # --- Detaching -------------------------------------------------------------------
@@ -317,8 +392,8 @@ def test_a_detached_client_stays_detached_when_the_server_is_back(server, schedu
     assert len(server.of_type(Attach)) == 1
 
 
-def test_a_detached_client_still_releases_the_steps_hits(server, scheduler):
-    assert scheduler.lookup("req-1", KEY_A) == "hit"
+def test_a_detached_client_still_releases_the_steps_commits(server, scheduler):
+    assert scheduler.commit_hits("req-1", [KEY_A])
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
     assert scheduler.lookup("req-2", KEY_B) == "miss"
     assert not scheduler.attached
@@ -333,6 +408,35 @@ def test_a_detached_client_still_releases_the_steps_hits(server, scheduler):
 def test_closing_an_attached_scheduler_sends_leave(server, scheduler):
     scheduler.close()
     assert len(server.of_type(Leave)) == 1
+
+
+@pytest.mark.parametrize(
+    "answer, call_timeout_ms",
+    [
+        (lambda m: UnknownClient(call_id=m.call_id), 200),
+        (lambda m: None, 20),  # waits out the call timeout, so a short one
+    ],
+    ids=["unknown client", "no answer"],
+)
+def test_closing_a_detached_scheduler_still_sends_leave(server, make_client, answer, call_timeout_ms):
+    # A request that timed out may have been served anyway; Leave releases what it took.
+    client = make_client(call_timeout_ms=call_timeout_ms)
+    assert client.attach(rank=None) == REGION
+    server.handler = answer
+    client.lookup("req-1", KEY_A)
+    assert not client.attached
+
+    client.close()
+
+    assert len(server.of_type(Leave)) == 1
+
+
+def test_closing_a_scheduler_whose_attach_was_refused_sends_no_leave(server, make_client):
+    client = make_client()
+    server.handler = lambda m: Refused(call_id=m.call_id, reason="no worker yet")
+    assert client.attach(rank=None) is None
+    client.close()
+    assert server.of_type(Leave, timeout_s=0.3) == []
 
 
 def test_closing_a_worker_sends_no_leave(server, make_client):
