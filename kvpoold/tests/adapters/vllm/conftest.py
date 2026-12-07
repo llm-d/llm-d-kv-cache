@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.config import (
 
 from kvpoold.adapters.vllm.manager import KVPooldOffloadingManager
 from kvpoold.adapters.vllm.spec import KVPooldOffloadingSpec
+from kvpoold.api.v1 import Lookup
 
 from ...server.conftest import server_config
 from ...server.helpers import BARRIER_KEY
@@ -118,8 +119,8 @@ def read_stats(running_tier):
 
 def barrier(manager: KVPooldOffloadingManager) -> None:
     """Return once the server has handled everything the manager sent before: a
-    request on the manager's socket, and its reply."""
-    manager.client.lookup("barrier", BARRIER_KEY)
+    request on the manager's socket, and its reply. A lookup reads and pins nothing."""
+    assert manager.client._session.call(Lookup, timeout_ms=5000, req_id="barrier", key=BARRIER_KEY) is not None
 
 
 @pytest.fixture

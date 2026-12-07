@@ -49,7 +49,12 @@ from kvpoold.api.v1 import CompletedTransfer
 if TYPE_CHECKING:
     from kvpoold.adapters.vllm.spec import KVPooldOffloadingSpec
 
-_LOOKUP_RESULTS = {"miss": LookupResult.MISS, "hit": LookupResult.HIT, "hit_pending": LookupResult.HIT_PENDING}
+_LOOKUP_RESULTS = {
+    "miss": LookupResult.MISS,
+    "hit": LookupResult.HIT,
+    "hit_pending": LookupResult.HIT_PENDING,
+    "retry": LookupResult.RETRY,
+}
 
 
 class KVPooldOffloadingManager(OffloadingManager):

@@ -47,6 +47,15 @@ def stored(keys: list[OffloadKey], request: ReqContext, success: bool = True) ->
     return CompletedTransfer(keys=keys, req_context=request, trigger=TRIGGER, success=success)
 
 
+def settle(manager: KVPooldOffloadingManager, offload_key: OffloadKey, request: ReqContext) -> LookupResult:
+    """The key's answer once the server has given one: a lookup answers RETRY
+    until its reply arrives."""
+    deadline = time.monotonic() + 5
+    while (result := manager.lookup(offload_key, request)) is LookupResult.RETRY and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return result
+
+
 def step_end(manager: KVPooldOffloadingManager, *transfers: CompletedTransfer) -> StepResult:
     return manager.on_step_end(StepEndContext(transfers=transfers))
 
@@ -69,7 +78,7 @@ def test_a_stored_key_is_a_hit_that_loads_from_the_chunk_it_was_stored_in(engine
     chunk_ids = store(manager, [0, 1])
 
     request = ReqContext(req_id="load")
-    assert [manager.lookup(key(i), request) for i in (0, 1)] == [LookupResult.HIT, LookupResult.HIT]
+    assert [settle(manager, key(i), request) for i in (0, 1)] == [LookupResult.HIT, LookupResult.HIT]
     assert manager.commit_hits([key(0), key(1)], request) is not None
     spec = manager.prepare_load([key(0), key(1)], request)
     manager.on_schedule_end(SCHEDULE_END)
@@ -83,14 +92,14 @@ def test_a_stored_key_is_a_hit_that_loads_from_the_chunk_it_was_stored_in(engine
 def test_a_key_being_stored_is_a_pending_hit(engine):
     manager = engine()
     assert manager.prepare_store([key(0)], ReqContext(req_id="store"), trigger=TRIGGER) is not None
-    assert manager.lookup(key(0), ReqContext(req_id="load")) is LookupResult.HIT_PENDING
+    assert settle(manager, key(0), ReqContext(req_id="load")) is LookupResult.HIT_PENDING
 
 
 def test_another_engine_hits_a_stored_key(engine):
     a = engine("engine-a")
     b = engine("engine-b")
     store(a, [0])
-    assert b.lookup(key(0), ReqContext(req_id="load")) is LookupResult.HIT
+    assert settle(b, key(0), ReqContext(req_id="load")) is LookupResult.HIT
 
 
 def test_a_full_pool_of_pinned_chunks_stores_nothing_and_retries_the_offer(engine):
@@ -128,7 +137,7 @@ def test_a_failed_store_leaves_no_chunk(engine, read_stats):
     assert output is not None
     step_end(manager, stored(output.keys_to_store, request, success=False))
 
-    assert manager.lookup(key(0), ReqContext(req_id="load")) is LookupResult.MISS
+    assert settle(manager, key(0), ReqContext(req_id="load")) is LookupResult.MISS
     values = read_stats(manager)
     assert values["client_writes"] == 0
     assert values["num_free_chunks"] == POOL_CHUNKS
@@ -148,7 +157,7 @@ def test_a_step_reports_no_pending_work_events_or_stats(engine):
 def test_a_lookup_pins_nothing(engine, read_stats):
     manager = engine()
     store(manager, [0])
-    assert manager.lookup(key(0), ReqContext(req_id="load")) is LookupResult.HIT
+    assert settle(manager, key(0), ReqContext(req_id="load")) is LookupResult.HIT
     assert read_stats(manager)["client_pins"] == 0
 
 
@@ -157,7 +166,7 @@ def test_a_commit_pins_its_keys_as_host_hits(engine, read_stats):
     store(manager, [0, 1])
     request = ReqContext(req_id="load")
     for i in (0, 1):
-        assert manager.lookup(key(i), request) is LookupResult.HIT
+        assert settle(manager, key(i), request) is LookupResult.HIT
 
     assert manager.commit_hits([key(0), key(1)], request) == {
         key(0): CacheHitSource.HOST,
@@ -171,10 +180,10 @@ def test_a_commit_with_a_key_evicted_since_its_lookup_is_refused(engine, read_st
     b = engine("engine-b")
     store(a, [0])
     request = ReqContext(req_id="load")
-    assert a.lookup(key(0), request) is LookupResult.HIT
+    assert settle(a, key(0), request) is LookupResult.HIT
     # Another engine's store evicts the key between the lookup and the commit.
     store(b, list(range(1, POOL_CHUNKS + 1)))
-    assert a.lookup(key(0), ReqContext(req_id="probe")) is LookupResult.MISS
+    assert settle(a, key(0), ReqContext(req_id="probe")) is LookupResult.MISS
 
     assert a.commit_hits([key(0)], request) is None
     assert read_stats(a)["client_pins"] == 0
@@ -213,7 +222,7 @@ def test_one_step_end_completes_the_steps_loads_and_stores(engine, read_stats):
     assert values["client_pins"] == 0
     assert values["client_writes"] == 0
     other = ReqContext(req_id="other")
-    assert [manager.lookup(key(i), other) for i in (1, 2)] == [LookupResult.HIT, LookupResult.MISS]
+    assert [settle(manager, key(i), other) for i in (1, 2)] == [LookupResult.HIT, LookupResult.MISS]
 
 
 def test_a_failed_load_releases_its_pins(engine, read_stats):
@@ -294,7 +303,7 @@ def test_an_engine_the_server_refused_misses_every_lookup_and_skips_every_store(
     # No worker attached first, so the server refuses the scheduler.
     manager = spec.get_manager()
     try:
-        assert manager.lookup(key(0), ReqContext(req_id="load")) is LookupResult.MISS
+        assert settle(manager, key(0), ReqContext(req_id="load")) is LookupResult.MISS
         assert manager.prepare_store([key(0)], ReqContext(req_id="store"), trigger=TRIGGER) is None
     finally:
         manager.shutdown()

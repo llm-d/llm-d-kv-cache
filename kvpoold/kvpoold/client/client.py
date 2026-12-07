@@ -21,8 +21,9 @@ translates its engine's calls into them. Every engine process makes a client:
   closes the client. It needs no connection after that.
 - The scheduler attaches with no rank and keeps the client for the engine's
   lifetime. Each call that reads or changes the pool's records goes to the
-  server: ``lookup``, ``commit_hits``, ``prepare_load`` and ``prepare_store``
-  wait for a reply; the other calls are notices.
+  server: ``commit_hits``, ``prepare_load`` and ``prepare_store`` wait for a
+  reply, ``lookup`` answers "retry" until its reply arrives, and the other calls
+  are notices.
 
 Pins: a lookup pins nothing. ``commit_hits`` pins every key a request will load,
 or none, so no other engine evicts them before this engine loads them.
@@ -76,6 +77,12 @@ DEFAULT_CALL_TIMEOUT_MS = 1000
 millisecond; a reply this late means the server is gone, and the step goes on
 without the pool."""
 
+DEFAULT_SUBMIT_TIMEOUT_MS = 60_000
+"""How long a submitted request may stay unanswered. A submit spans the model work
+between the step that sends it and the step that reads its reply, so this bounds a
+reply's life rather than detecting a dead server: a late reply is dropped, and a
+request the server never answered costs the client nothing past this."""
+
 
 class KVPooldClient:
     def __init__(
@@ -86,6 +93,7 @@ class KVPooldClient:
         *,
         attach_timeout_ms: int = DEFAULT_ATTACH_TIMEOUT_MS,
         call_timeout_ms: int = DEFAULT_CALL_TIMEOUT_MS,
+        submit_timeout_ms: int = DEFAULT_SUBMIT_TIMEOUT_MS,
     ) -> None:
         """``client_id`` is the engine's id, the same in every process of the engine."""
         self.address = address
@@ -93,6 +101,7 @@ class KVPooldClient:
         self.kv_bytes_per_chunk = kv_bytes_per_chunk
         self._attach_timeout_ms = attach_timeout_ms
         self._call_timeout_ms = call_timeout_ms
+        self._submit_timeout_ms = submit_timeout_ms
         self._session = Session(address)
         self._attached = False
         """Whether this is a scheduler's client, attached to the server now."""
@@ -102,6 +111,11 @@ class KVPooldClient:
         self._commits: dict[str, Counter[OffloadKey]] = {}
         """Each request's committed keys this step that are not loaded yet: the
         pins to release at the step's end."""
+        self._answers: dict[str, dict[OffloadKey, LookupResult]] = {}
+        """Each request's looked-up keys: "retry" while the lookup is outstanding,
+        then the server's answer, until the request finishes."""
+        self._outstanding: dict[int, tuple[str, OffloadKey]] = {}
+        """The call id of each outstanding lookup, to its request and key."""
 
     @property
     def attached(self) -> bool:
@@ -133,13 +147,64 @@ class KVPooldClient:
     # --- Loads ------------------------------------------------------------------
 
     def lookup(self, req_id: str, key: OffloadKey) -> LookupResult:
-        """One key of one request. It pins nothing."""
+        """One key of one request. It pins nothing, and never waits on the server.
+
+        A key the request has not looked up is asked about, and answers "retry"
+        until its reply arrives. "retry" is vLLM's "ask again next step", so the
+        scheduler comes back for it. The answer is kept until the request
+        finishes, so looking the key up again sends nothing, except for
+        "hit_pending": the key is asked about again, until it is readable.
+        A stale "hit" is safe, as ``commit_hits`` checks every key again.
+        """
         if not self._attached:
             return "miss"
-        reply = self._call(Lookup, req_id=req_id, key=key)
-        if not isinstance(reply, LookupOk):
+        self._take_replies()
+        if not self._attached:
             return "miss"
-        return reply.result
+        answers = self._answers.setdefault(req_id, {})
+        answer = answers.get(key)
+        if answer == "hit_pending":
+            del answers[key]
+        if answer is not None:
+            return answer
+        call_id = self._session.submit(Lookup, self._submit_timeout_ms, req_id=req_id, key=key)
+        if call_id is None:
+            # No server is connected, as a call returns None at once.
+            self._detach()
+            return "miss"
+        answers[key] = "retry"
+        self._outstanding[call_id] = (req_id, key)
+        return "retry"
+
+    def _take_replies(self) -> None:
+        """Apply the lookup replies that have arrived, without waiting on the ones
+        that have not. A reply for a request that finished is dropped."""
+        detach = False
+        for call_id, reply in self._session.take_replies().items():
+            req_id, key = self._outstanding.pop(call_id)
+            answer: LookupResult = "miss"
+            if isinstance(reply, LookupOk):
+                answer = reply.result
+            elif reply is None or isinstance(reply, UnknownClient):
+                # None: the reply passed its deadline, so the server is gone.
+                detach = True
+            else:
+                logger.warning("The pool server answered a lookup %r; its key misses", reply)
+            answers = self._answers.get(req_id)
+            if answers is not None:
+                answers[key] = answer
+        if detach:
+            self._detach()
+
+    def _detach(self) -> None:
+        """Detach, logging it the first time. A detached client misses every
+        lookup, so the outstanding ones are dropped."""
+        self._outstanding.clear()
+        if self._attached:
+            logger.warning(
+                "Serving without the shared CPU pool: the pool server did not answer or does not know this engine"
+            )
+        self._attached = False
 
     def commit_hits(self, req_id: str, keys: Sequence[OffloadKey]) -> bool:
         """Pin every key the request will load, and return whether they were
@@ -219,6 +284,8 @@ class KVPooldClient:
     # --- Requests and lifetime ----------------------------------------------------
 
     def request_finished(self, req_id: str) -> None:
+        """Forget the request's lookups, and tell the server."""
+        self._answers.pop(req_id, None)
         self._session.notify(RequestFinished(req_id=req_id))
 
     def close(self) -> None:
@@ -242,11 +309,7 @@ class KVPooldClient:
         not know this engine, mark the client detached."""
         reply = self._session.call(request_type, timeout_ms=self._call_timeout_ms, **fields)
         if reply is None or isinstance(reply, UnknownClient):
-            if self._attached:
-                logger.warning(
-                    "Serving without the shared CPU pool: the pool server did not answer or does not know this engine"
-                )
-            self._attached = False
+            self._detach()
         return reply
 
 
