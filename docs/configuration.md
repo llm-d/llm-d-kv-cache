@@ -182,6 +182,8 @@ Configures the Valkey-backed KV block index implementation. Valkey is a Redis-co
 
 **Note**: Both Redis and Valkey configurations use the same `RedisIndexConfig` structure since Valkey is API-compatible with Redis.
 
+**Other Redis-protocol servers**: The Redis index uses hashes, sorted sets, pipelines, `SCAN`, and two small Lua scripts that declare their keys, so it works with other servers that speak the Redis protocol. Dragonfly v2.1.0 passes the shared index behavior tests (`testCommonIndexBehavior`) with default flags; point `redisConfig.address` at it like any Redis server.
+
 ## Tokenization Configuration
 
 > **Deprecated.** The in-process tokenization pool described below is retained
