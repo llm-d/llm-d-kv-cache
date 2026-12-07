@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-d-kvpoold"
+dynamic = ["version"]
+description = "One CPU KV-cache pool per node, shared by every vLLM engine on it"
+readme = "README.md"
+maintainers = [{ name = "llm-d community" }]
+requires-python = ">=3.12"
+dependencies = [
+    "vllm",
+    "msgspec",
+    "pyzmq",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff"]
+
+[project.scripts]
+kvpoold = "kvpoold.server.cli:main"
+
+# Resolve spec_name = "KVPooldOffloadingSpec" without a spec_module_path, as
+# vLLM's own specs are resolved.
+[project.entry-points."vllm.general_plugins"]
+kvpoold = "kvpoold.adapters.vllm.plugin:register"
+
+[tool.setuptools.dynamic]
+version = { attr = "kvpoold.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["kvpoold*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# The repo-wide rules, with this directory as the project root, so isort sees kvpoold as first-party.
+[tool.ruff]
+extend = "../ruff.toml"

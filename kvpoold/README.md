@@ -1,0 +1,69 @@
+# kvpoold
+
+One CPU KV-cache pool per node, shared by every vLLM engine on it.
+
+`kvpoold` is a per-node server that owns the pool's records. Each engine selects `KVPooldOffloadingSpec` in `--kv-transfer-config`. Its offloading manager sends every call that reads or changes the pool to `kvpoold`, and its GPU workers copy KV data directly to and from a shared region in the host's `/dev/shm`. An engine's stored chunks are hits for every other engine on the node.
+
+The design is in the RFC, [llm-d/llm-d#3047](https://github.com/llm-d/llm-d/issues/3047).
+
+## Quick start
+
+Run the server, on a node where it and the engines mount the host's `/dev/shm` at `/host-shm`:
+
+```bash
+kvpoold \
+    --pool-bytes $((64 << 30)) \
+    --kv-bytes-per-chunk <engines' chunk size> \
+    --address ipc:///host-shm/kvpoold.sock \
+    --region-dir /host-shm
+```
+
+Point each engine at it:
+
+```bash
+vllm serve <model> --kv-transfer-config '{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "spec_name": "KVPooldOffloadingSpec",
+    "canonical_layout": true,
+    "kvpoold_address": "ipc:///host-shm/kvpoold.sock"
+  }}'
+```
+
+The engine sets no pool size and no region location; both come from the server. The server's `--kv-bytes-per-chunk` must be the engines' chunk size: an engine with another one serves without the pool, and its log names its size. Every flag and key is in [docs/deployment.md](docs/deployment.md).
+
+## Docs
+
+- [docs/architecture.md](docs/architecture.md): the pool and its region, pins and writes, engines without the pool, start and stop, logging.
+- [docs/api.md](docs/api.md): the messages between engines and the server, and the messages of one engine step.
+- [docs/deployment.md](docs/deployment.md): running `kvpoold` as a DaemonSet, its flags, and configuring an engine.
+- [docs/upstream-versions.md](docs/upstream-versions.md): the vLLM that kvpoold is tested with, and what it uses from it.
+
+## Layout
+
+- `kvpoold/api/v1/`: the wire protocol, which does not import vLLM: `messages.py`, and the region descriptor in `region.py`.
+- `kvpoold/client/`: one engine process's side of the protocol, independent of the engine: `KVPooldClient`, over the DEALER transport in `session.py`.
+- `kvpoold/adapters/vllm/`: the vLLM adapter: `KVPooldOffloadingSpec` (`spec.py`), the `KVPooldOffloadingManager` over `KVPooldClient` (`manager.py`), and the `vllm.general_plugins` registration (`plugin.py`).
+- `kvpoold/server/`: the server: the CLI and `ServerConfig`, the request loop (`app.py`), the records (`pool.py`), the engines' state (`clients.py`), and the region (`region.py`).
+- `tests/`: unit tests, by package.
+
+## Limits
+
+- An engine that dies without sending `Leave` keeps its pins and its in-flight writes. Those chunks cannot be evicted, and the pool does not release them, until the server restarts.
+- Restarting the server means restarting the node's engines. A new server starts a new region and an empty pool; the engines that were running keep serving without the pool.
+- Every engine on the node must run the same model, config and layout, with the same block hash function and `PYTHONHASHSEED`, and nothing checks it. An engine with another layout corrupts chunks or crashes a worker with SIGBUS. An engine with another model that has the same tokenizer and layout loads the wrong KV.
+- The pool publishes no KV events.
+- A server that stops answering between an engine's commit and its load cannot be recovered from: vLLM gives a manager no way to fail a load, so the engine stops with an error rather than compute on KV it never loaded.
+- `KVPooldOffloadingManager` does not override vLLM's `reset_cache`, so an engine's connector cache reset does not reach the pool. vLLM resets the connector on `/pause` (by default with `clear_cache`, which weight updates use), on sleep and on release of KV cache memory, and on `/reset_prefix_cache` only with `reset_external`. After such a reset, the pool keeps its chunks. Block hashes cover token ids only, so those chunks stay hits for the same keys, and after a weight update an engine can load KV computed with the old weights. vLLM drops the completions of the copies in flight at the reset, so the engine never sends them in `CompleteTransfers`, and their pins and writes are held until the engine leaves.
+- With HiSparse together with async scheduling or pipeline parallelism, vLLM defers some loads to a later step (`deferred_loads` in the scheduler). Such a load runs after the end of the step released its commit's pins, so the scheduler stops with an error at it: the client asserts in `prepare_load` that the request committed the key in the current step. kvpoold does not support that configuration.
+- An attach waits up to `attach_timeout_ms` for a server to connect, then up to the same again for its reply. With no `kvpoold` running on the node, each GPU worker waits the full `attach_timeout_ms` (the workers wait in parallel), and then the scheduler waits it again, so at the default 300 000 ms an engine starts serving without the pool after about 10 minutes.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+make test lint
+```
+
+The package imports vLLM internals, so run the tests against the vLLM it is tested with (see [docs/upstream-versions.md](docs/upstream-versions.md)).

@@ -1,0 +1,16 @@
+# The build context is this directory; only pyproject.toml, README.md and the
+# kvpoold package go into the image.
+
+# Caches
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+*.egg-info
+
+# Not installed into the image
+tests
+docs
+Makefile
+Dockerfile
+.dockerignore
