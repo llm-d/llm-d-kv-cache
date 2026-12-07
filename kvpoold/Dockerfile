@@ -30,7 +30,7 @@
 # The vLLM a build is pinned to (docs/upstream-versions.md). Server and engines
 # on a node must run the same vLLM, so pin the engines' image to this commit too.
 # No release has it, so it comes from that commit's wheel index.
-ARG VLLM_COMMIT=b93d6e4c177b74ebb122682ccbf5fba97f44cf02
+ARG VLLM_COMMIT=2bb7eba33984ce19999b3118142b1a32b2f2cb37
 
 # The server only imports vLLM's CPU offloading code, so torch is CPU-only
 # here: a CUDA torch would add its own GPU libraries for a process that never

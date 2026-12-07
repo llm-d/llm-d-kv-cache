@@ -26,7 +26,7 @@ from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 logger = logging.getLogger(__name__)
 
-SPEC_NAME = "PoolOffloadingSpec"
+SPEC_NAME = "KVPooldOffloadingSpec"
 
 
 def register() -> None:

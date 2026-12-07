@@ -28,10 +28,13 @@ class ClientContext:
     scheduler: bytes | None = None
     """The scheduler process's ZMQ identity; None until it attaches."""
     pins: dict[bytes, int] = field(default_factory=dict)
-    """Key to the number of pins on it: hits, and keys being loaded; the client's
-    share of the key's ref_cnt."""
+    """Key to the number of pins on it: committed keys, and keys being loaded; the
+    client's share of the key's ref_cnt."""
     writes: set[bytes] = field(default_factory=set)
     """Keys with ref_cnt -1 the client fills."""
     requests: dict[str, ReqContext] = field(default_factory=dict)
     """Request id to what vLLM's manager and cache policy keep for the request,
     and the positions of its keys."""
+    load_chunk_ids: dict[str, list[int]] = field(default_factory=dict)
+    """Request id to the chunk ids its commit pinned, until the request loads them.
+    A pinned chunk keeps its chunk id, so these are the ids to hand back."""

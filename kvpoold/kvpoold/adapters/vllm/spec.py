@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``PoolOffloadingSpec``: vLLM's CPU offloading on the node's shared pool.
+"""``KVPooldOffloadingSpec``: vLLM's CPU offloading on the node's shared pool.
 
 vLLM builds one instance in the scheduler process and one in each GPU worker.
 The pool server owns the pool:
 
 - ``create_worker()``, in each GPU worker, attaches to the server, maps the
   region it describes, and builds vLLM's stock ``CPUOffloadingWorker`` on it.
-- ``get_manager()``, in the scheduler, returns ``PoolOffloadingManager``,
+- ``get_manager()``, in the scheduler, returns ``KVPooldOffloadingManager``,
   which attaches and sends every manager call to the server.
 
 Both talk to the server through a ``KVPooldClient`` from ``make_client()``. A worker
@@ -49,7 +49,7 @@ from kvpoold.client import KVPooldClient
 from kvpoold.client.client import DEFAULT_ATTACH_TIMEOUT_MS, DEFAULT_CALL_TIMEOUT_MS, warn_without_pool
 
 
-class PoolOffloadingSpec(CPUOffloadingSpec):
+class KVPooldOffloadingSpec(CPUOffloadingSpec):
     # CPUOffloadingSpec does not validate the canonical layout, and
     # TieringOffloadingSpec's check reads only self.config, so it runs as is on
     # this spec. It records self.all_layers_portable.
@@ -78,9 +78,9 @@ class PoolOffloadingSpec(CPUOffloadingSpec):
     def get_manager(self) -> OffloadingManager:
         if self._manager is None:
             # Imported here: only the scheduler process builds a manager.
-            from kvpoold.adapters.vllm.manager import PoolOffloadingManager
+            from kvpoold.adapters.vllm.manager import KVPooldOffloadingManager
 
-            self._manager = PoolOffloadingManager(self)
+            self._manager = KVPooldOffloadingManager(self)
         return self._manager
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:

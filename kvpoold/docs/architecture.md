@@ -4,7 +4,7 @@
 
 `kvpoold` runs once per node. It owns the pool's records; the KV data lives in a shared region that every engine on the node maps.
 
-- **The region** is one or more segment files in `--region-dir` (`kvpoold.mmap`, `kvpoold.mmap.1`, ...), split by vLLM's `SharedOffloadRegion`. The first GPU worker's attach creates the pool: the records, then the region, whose pages the server pre-faults so their memory is charged to its pod. The chunk size is that worker's `kv_bytes_per_chunk`, and the number of chunks is `--pool-bytes` divided by it. The server then keeps no mapping or file descriptor of the files; they keep their pages and outlive the server. Each GPU worker maps the whole region and copies its own rank's bytes of each chunk.
+- **The region** is one or more segment files in `--region-dir` (`kvpoold.mmap`, `kvpoold.mmap.1`, ...), split by vLLM's `SharedOffloadRegion`. The first GPU worker's attach creates the pool: the records, then the region, whose pages the server pre-faults so their memory is charged to its pod. The chunk size is that worker's `kv_bytes_per_chunk`, and the number of chunks is `--pool-bytes` divided by it. Every later attach must send the same chunk size, since each engine copies with the size it sends. The server then keeps no mapping or file descriptor of the files; they keep their pages and outlive the server. Each GPU worker maps the whole region and copies its own rank's bytes of each chunk.
 - **The records** are vLLM's `CPUOffloadingManager` over the region's chunks, shared by every engine, so chunk allocation, eviction and the cache policy are vLLM's. Keys are vLLM's, so engines that compute the same tokens share chunks.
 - **Copies** never go through the server. A GPU worker copies between its GPU and the region with vLLM's `CPUOffloadingWorker`; the server hands out chunk ids.
 
@@ -12,14 +12,16 @@ A first attach that fails creates nothing, and the next one tries again. Later a
 
 ## Pins and writes
 
-- **A pin** is one unit of a key's `ref_cnt`, held by one engine. `Lookup` pins each hit, so no other engine evicts it before this engine loads it. `PrepareLoad` hands the pin over to vLLM's `prepare_load`, so it carries the load, and `CompleteLoad` releases it. At the end of each step, `ReleaseHits` releases the step's hits that were not loaded.
-- **A write** is a key with `ref_cnt` -1 that one engine fills, from `PrepareStore` until `CompleteStore`. A failed store drops its chunks.
+- **A pin** is one unit of a key's `ref_cnt`, held by one engine. `Lookup` pins nothing. `CommitHits` pins every key a request will load, or none if one is no longer readable, so no other engine evicts them before this engine loads them. The commit is vLLM's `prepare_load`, so it is also where the chunk ids come from: the server keeps them until the request's `PrepareLoad`, whose reply is those ids. The load's entry in `CompleteTransfers` releases the pin. At the end of each step, `ReleaseHits` releases the committed keys that were not loaded: those vLLM cut from the hit after the commit, and those of requests that got no device blocks. A request that commits again, or drops its commit, releases its earlier commit at once.
+- **A write** is a key with `ref_cnt` -1 that one engine fills, from `PrepareStore` until its entry in `CompleteTransfers`. A failed store drops its chunks.
+
+A store that does not fit is stored in part, as vLLM's manager does: the lowest positions that fit are stored, every idle chunk in the pool is evicted to make room for them, whichever engine stored it, and the rest come back as `keys_to_retry` for the engine to offer in a later step. Pinned chunks and writes are never evicted.
 
 An engine that stops cleanly sends `Leave`, which releases its pins, fails its writes and removes it from the server. An engine that dies without it keeps them until the server restarts. The server keeps no connection to a GPU worker after its attach, so it never notices that a worker died.
 
 ## Engines without the pool
 
-A scheduler whose attach is refused or unanswered, or whose later request gets no answer or `UnknownClient`, is detached for good: every lookup misses and every store is skipped, so the engine serves without the pool. If that happens between a lookup and its load, the engine stops with an error, because vLLM cannot fail a load at that point.
+A scheduler whose attach is refused or unanswered, or whose later request gets no answer or `UnknownClient`, is detached for good: every lookup misses and every store is skipped, so the engine serves without the pool. It still sends `Leave` at shutdown, which releases what a request that timed out took on the server anyway. If it is detached between a commit and its load, the engine stops with an error, because vLLM cannot fail a load at that point; a detach before the commit only makes the commit fail, and vLLM computes the tokens instead.
 
 A GPU worker that the server refuses, or that cannot reach the server or map its region, accepts every copy and reports it failed. A failed store drops its chunks. A failed load finishes its request with an error under vLLM's default `kv_load_failure_policy="fail"`, and is recomputed under `"recompute"`.
 

@@ -34,14 +34,14 @@ SIGTERM and SIGINT stop the server.
 
 ## Engines
 
-The engine's image has the `kvpoold` package installed, which registers `PoolOffloadingSpec` with vLLM. Its pod mounts the host's `/dev/shm` and has `kvpoold`'s gid (see Permissions).
+The engine's image has the `kvpoold` package installed, which registers `KVPooldOffloadingSpec` with vLLM. Its pod mounts the host's `/dev/shm` and has `kvpoold`'s gid (see Permissions).
 
 ```bash
 vllm serve <model> --kv-transfer-config '{
   "kv_connector": "OffloadingConnector",
   "kv_role": "kv_both",
   "kv_connector_extra_config": {
-    "spec_name": "PoolOffloadingSpec",
+    "spec_name": "KVPooldOffloadingSpec",
     "canonical_layout": true,
     "kvpoold_address": "ipc:///host-shm/kvpoold.sock"
   }}'

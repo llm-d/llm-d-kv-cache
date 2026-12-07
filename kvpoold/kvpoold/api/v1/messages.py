@@ -68,15 +68,25 @@ class Attach(_Call):
 
 
 class Lookup(_Call):
-    """One key of one request. A hit is pinned for the request."""
+    """One key of one request. It pins nothing: a hit can be evicted before the
+    request commits to it."""
 
     req_id: str
     key: OffloadKey
 
 
+class CommitHits(_Call):
+    """vLLM's ``commit_hits``: every key the request's load will read. Either every
+    key is readable and pinned for the request, or none is pinned. No access is
+    recorded until the request loads the keys."""
+
+    req_id: str
+    keys: list[OffloadKey]
+
+
 class PrepareLoad(_Call):
-    """Keys the request got as hits this step and now loads. Each one's pin from
-    its lookup carries the load."""
+    """Keys the request committed to this step and now loads. Each one's pin from
+    its commit carries the load."""
 
     req_id: str
     keys: list[OffloadKey]
@@ -95,13 +105,22 @@ class PrepareStore(_Call):
 # --- Notices, from engine processes ----------------------------------------
 
 
-class CompleteLoad(_Message):
-    keys: list[OffloadKey]
+class CompletedTransfer(msgspec.Struct, kw_only=True, frozen=True, array_like=True):
+    """One load or store job that every GPU worker of the engine has finished."""
 
-
-class CompleteStore(_Message):
     keys: list[OffloadKey]
+    store: bool
+    """True for a store, False for a load."""
     success: bool
+    """False when a worker reported the job failed."""
+
+
+class CompleteTransfers(_Message):
+    """vLLM's ``on_step_end``: the jobs the engine's workers finished since the
+    last one, in the order they were reported. A load's pins are released; a
+    store's chunks become readable, or are dropped when it failed."""
+
+    transfers: list[CompletedTransfer]
 
 
 class RequestFinished(_Message):
@@ -112,10 +131,12 @@ class RequestFinished(_Message):
 
 
 class ReleaseHits(_Message):
-    """At the end of a step: the step's hits that were not loaded."""
+    """Committed hits that will not be loaded: at the end of a step, the step's
+    committed keys that were not loaded, and at once, the keys of a commit the
+    engine dropped."""
 
     hits: list[tuple[OffloadKey, int]]
-    """(key, count): a key hit by several requests is released once per hit."""
+    """(key, count): a key committed by several requests is released once per commit."""
 
 
 class Leave(_Message):
@@ -137,13 +158,22 @@ class Refused(_Call):
     """A request that is not served: an attach of another protocol version, a
     scheduler's attach before any worker of the pool has attached, an attach
     when the region cannot be created, or a PrepareLoad of a key the client
-    holds no pin on."""
+    did not commit to."""
 
     reason: str
 
 
 class LookupOk(_Call):
     result: LookupResult
+
+
+class Committed(_Call):
+    """Every key of a CommitHits is pinned for the request."""
+
+
+class NotCommitted(_Call):
+    """A key of a CommitHits is no longer readable, so none was pinned. vLLM's
+    ``commit_hits`` returns None, and the engine computes the tokens instead."""
 
 
 class LoadSpec(_Call):
@@ -153,10 +183,15 @@ class LoadSpec(_Call):
 
 
 class StoreSpec(_Call):
-    """The keys to store and their chunk ids, in the same order."""
+    """The keys to store and their chunk ids, in the same order, and the keys to
+    offer again in a later step."""
 
     keys_to_store: list[OffloadKey]
     chunk_ids: list[int]
+    keys_to_retry: list[OffloadKey]
+    """vLLM's ``keys_to_retry``: the offered keys the pool had no room for. Within
+    a KV cache group, they are the offered keys from the first one that did not
+    fit on, by position, including keys that are already stored."""
 
 
 class NoSpace(_Call):
@@ -170,14 +205,14 @@ class UnknownClient(_Call):
 
 # --- What each side decodes -------------------------------------------------
 
-Request = Attach | Lookup | PrepareLoad | PrepareStore
+Request = Attach | Lookup | CommitHits | PrepareLoad | PrepareStore
 """Every message that gets a reply."""
 
-Notice = CompleteLoad | CompleteStore | RequestFinished | ReleaseHits | Leave
+Notice = CompleteTransfers | RequestFinished | ReleaseHits | Leave
 """Every message that gets no reply."""
 
 ToServer = Request | Notice
 """Every message the pool server receives."""
 
-FromServer = AttachOk | Refused | LookupOk | LoadSpec | StoreSpec | NoSpace | UnknownClient
+FromServer = AttachOk | Refused | LookupOk | Committed | NotCommitted | LoadSpec | StoreSpec | NoSpace | UnknownClient
 """Every message an engine process receives."""

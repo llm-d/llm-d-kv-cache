@@ -37,20 +37,21 @@ import threading
 import msgspec
 import zmq
 from vllm.utils.network_utils import make_zmq_socket
-from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 
 from kvpoold.api.v1 import (
     PROTOCOL_VERSION,
     Attach,
     AttachOk,
-    CompleteLoad,
-    CompleteStore,
+    CommitHits,
+    Committed,
+    CompleteTransfers,
     FromServer,
     Leave,
     LoadSpec,
     Lookup,
     LookupOk,
     NoSpace,
+    NotCommitted,
     PrepareLoad,
     PrepareStore,
     Refused,
@@ -72,9 +73,7 @@ logger = logging.getLogger(__name__)
 
 class KVPooldServer:
     def __init__(self, config: ServerConfig) -> None:
-        CachePolicyFactory.get_cache_policy_cls(
-            config.cache_policy, config.cache_policy_module_path
-        )  # fails fast on an unknown name
+        Pool.validate_config(config.cache_policy, config.cache_policy_module_path)
         self.config = config
 
         self.region: ShmFileRegion | None = None
@@ -122,6 +121,11 @@ class KVPooldServer:
             identity, _, payload = frames
             self._handle(identity, payload)
             handled += 1
+        # The manager's counters are per batch and are reset when they are read,
+        # so read them once a batch.
+        # TODO: export these as the server's stats instead of dropping them.
+        if self.pool is not None:
+            self.pool.get_stats()
         return handled
 
     def close(self) -> None:
@@ -176,21 +180,33 @@ class KVPooldServer:
             case Lookup():
                 result = pool.lookup(client, message.req_id, message.key)
                 return LookupOk(call_id=message.call_id, result=result.name.lower())
+            case CommitHits():
+                if pool.commit_hits(client, message.req_id, message.keys):
+                    return Committed(call_id=message.call_id)
+                return NotCommitted(call_id=message.call_id)
             case PrepareLoad():
                 chunk_ids = pool.prepare_load(client, message.req_id, message.keys, message.positions)
                 if chunk_ids is None:
-                    return Refused(call_id=message.call_id, reason="a key to load is not pinned for this client")
+                    return Refused(call_id=message.call_id, reason="a key to load was not committed by this client")
                 return LoadSpec(call_id=message.call_id, chunk_ids=chunk_ids)
             case PrepareStore():
                 stored = pool.prepare_store(client, message.req_id, message.keys, message.positions)
                 if stored is None:
                     return NoSpace(call_id=message.call_id)
-                keys_to_store, chunk_ids = stored
-                return StoreSpec(call_id=message.call_id, keys_to_store=keys_to_store, chunk_ids=chunk_ids)
-            case CompleteLoad():
-                pool.complete_load(client, message.keys)
-            case CompleteStore():
-                pool.complete_store(client, message.keys, message.success)
+                keys_to_store, chunk_ids, keys_to_retry = stored
+                return StoreSpec(
+                    call_id=message.call_id,
+                    keys_to_store=keys_to_store,
+                    chunk_ids=chunk_ids,
+                    keys_to_retry=keys_to_retry,
+                )
+            case CompleteTransfers():
+                for transfer in message.transfers:
+                    if transfer.store:
+                        pool.complete_store(client, transfer.keys, transfer.success)
+                    else:
+                        # A failed load is released as a done one.
+                        pool.complete_load(client, transfer.keys)
             case RequestFinished():
                 pool.request_finished(client, message.req_id)
             case ReleaseHits():
@@ -198,7 +214,7 @@ class KVPooldServer:
             case Leave():
                 if client.scheduler is not None:
                     self._client_id_by_identity.pop(client.scheduler, None)
-                pool.release_client(client)
+                pool.detach_client(client.client_id)
                 logger.info("%s left", client.client_id)
         return None
 
@@ -222,10 +238,7 @@ class KVPooldServer:
             return refuse(reason)
         assert self.region is not None and self.pool is not None
 
-        context = self.clients.get(msg.client_id)
-        if context is None:
-            context = ClientContext(client_id=msg.client_id)
-            self.pool.clients[msg.client_id] = context
+        context = self.pool.attach_client(msg.client_id)
         if msg.rank is None:
             if context.scheduler is not None:
                 self._client_id_by_identity.pop(context.scheduler, None)
@@ -237,9 +250,17 @@ class KVPooldServer:
 
     def _check_layout(self, msg: Attach) -> str | None:
         """Fix the pool's layout on the first attach, by creating the pool and its
-        region; return why that failed, or None. A failed attach creates nothing,
-        so the next first attach tries again."""
+        region; return why this attach does not fit that layout, or None. A failed
+        first attach creates nothing, so the next first attach tries again."""
         if self.region is not None:
+            # The region's files are sized for the first worker's chunks, and every
+            # engine copies with the chunk size it sends, so one that copies in a
+            # different size would not line up with the region's chunks.
+            if msg.kv_bytes_per_chunk != self.region.kv_bytes_per_chunk:
+                return (
+                    f"a chunk of {msg.kv_bytes_per_chunk} bytes; the pool's chunks are "
+                    f"{self.region.kv_bytes_per_chunk} bytes"
+                )
             return None
         try:
             num_chunks = self.config.pool_bytes // msg.kv_bytes_per_chunk

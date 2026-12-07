@@ -17,12 +17,12 @@
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 from kvpoold.adapters.vllm import plugin
-from kvpoold.adapters.vllm.spec import PoolOffloadingSpec
+from kvpoold.adapters.vllm.spec import KVPooldOffloadingSpec
 
 
 def test_spec_name_alone_selects_the_spec():
     plugin.register()
-    assert OffloadingSpecFactory.get_spec_cls({"spec_name": plugin.SPEC_NAME}) is PoolOffloadingSpec
+    assert OffloadingSpecFactory.get_spec_cls({"spec_name": plugin.SPEC_NAME}) is KVPooldOffloadingSpec
 
 
 def test_registering_again_is_harmless():

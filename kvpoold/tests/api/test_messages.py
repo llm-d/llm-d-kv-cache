@@ -22,8 +22,8 @@ from kvpoold.api.v1 import (
     PROTOCOL_VERSION,
     Attach,
     AttachOk,
-    CompleteLoad,
-    CompleteStore,
+    CompletedTransfer,
+    CompleteTransfers,
     FromServer,
     Leave,
     LoadSpec,
@@ -62,9 +62,14 @@ TO_SERVER = [
     Lookup(call_id=3, req_id="req-1", key=KEY_A),
     PrepareLoad(call_id=4, req_id="req-1", keys=[KEY_A, KEY_B], positions=[16, None]),
     PrepareStore(call_id=5, req_id="req-2", keys=[KEY_A, KEY_B], positions=[16, None]),
-    CompleteLoad(keys=[KEY_A]),
-    CompleteStore(keys=[KEY_B], success=False),
-    CompleteStore(keys=[KEY_A, KEY_B], success=True),
+    CompleteTransfers(transfers=[]),
+    CompleteTransfers(
+        transfers=[
+            CompletedTransfer(keys=[KEY_A], store=False, success=True),
+            CompletedTransfer(keys=[KEY_B], store=True, success=False),
+            CompletedTransfer(keys=[KEY_A, KEY_B], store=True, success=True),
+        ]
+    ),
     RequestFinished(req_id="req-1"),
     ReleaseHits(hits=[(KEY_A, 2), (KEY_B, 1)]),
     Leave(),
@@ -75,7 +80,7 @@ FROM_SERVER = [
     Refused(call_id=2, reason="protocol version 2; this pool server speaks 1"),
     LookupOk(call_id=3, result="hit_pending"),
     LoadSpec(call_id=4, chunk_ids=[0, 3]),
-    StoreSpec(call_id=5, keys_to_store=[KEY_B], chunk_ids=[2]),
+    StoreSpec(call_id=5, keys_to_store=[KEY_B], chunk_ids=[2], keys_to_retry=[KEY_A]),
     NoSpace(call_id=6),
     UnknownClient(call_id=9),
 ]
@@ -100,9 +105,17 @@ def test_from_server_round_trip(message):
 
 
 def test_extra_trailing_elements_of_a_message_are_ignored():
-    tag = CompleteStore.__struct_config__.tag
-    long = msgspec.msgpack.encode([tag, [KEY_A], True, "extra"])
-    assert SERVER.decode(long) == CompleteStore(keys=[KEY_A], success=True)
+    tag = RequestFinished.__struct_config__.tag
+    long = msgspec.msgpack.encode([tag, "req-1", "extra"])
+    assert SERVER.decode(long) == RequestFinished(req_id="req-1")
+
+
+def test_extra_trailing_elements_of_a_transfer_are_ignored():
+    tag = CompleteTransfers.__struct_config__.tag
+    long = msgspec.msgpack.encode([tag, [[[KEY_A], True, False, "extra"]]])
+    assert SERVER.decode(long) == CompleteTransfers(
+        transfers=[CompletedTransfer(keys=[KEY_A], store=True, success=False)]
+    )
 
 
 def test_an_attach_without_kv_bytes_per_chunk_does_not_decode():

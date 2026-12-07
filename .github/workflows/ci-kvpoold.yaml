@@ -22,9 +22,9 @@ concurrency:
 
 env:
   # The vLLM commit kvpoold is tested with (docs/upstream-versions.md):
-  # vllm-project/vllm#67258's merge commit, which no release has. vLLM
+  # vllm-project/vllm#70192's merge commit, which no release has. vLLM
   # publishes a wheel for every main commit at https://wheels.vllm.ai/<commit>.
-  VLLM_COMMIT: b93d6e4c177b74ebb122682ccbf5fba97f44cf02
+  VLLM_COMMIT: 2bb7eba33984ce19999b3118142b1a32b2f2cb37
 
 jobs:
   test:
