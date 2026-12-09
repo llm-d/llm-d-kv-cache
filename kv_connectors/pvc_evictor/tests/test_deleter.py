@@ -104,6 +104,12 @@ def test_extract_block_hash_invalid_hex_chars():
     assert extract_block_hash("/cache/ghijklmnopqrstuv.bin") is None
 
 
+def test_extract_block_hash_ignores_vllm_tmp_files():
+    # Removing a temp file must not publish a BlockRemoved event.
+    assert extract_block_hash("/cache/m_r0/abc/de_g0/abcdef0123456789.bin_123.tmp") is None
+    assert extract_block_hash("/cache/.o_direct_probe_123.tmp") is None
+
+
 def test_extract_block_hash_directory_path():
     assert extract_block_hash("/cache/abc/de/") is None
 
@@ -346,6 +352,33 @@ def test_delete_batch_honors_configured_age(tmp_path, monkeypatch, age_seconds, 
         False,
         logging.getLogger("test"),
         file_access_time_threshold_minutes=threshold_minutes,
+    )
+
+    assert result == ((1, 5, [str(candidate)]) if deleted else (0, 0, []))
+    assert candidate.exists() is not deleted
+
+
+@pytest.mark.parametrize("check_access_time,deleted", [(True, False), (False, True)])
+def test_delete_batch_can_skip_the_access_age_check(tmp_path, monkeypatch, check_access_time, deleted):
+    """check_access_time=False is for callers with their own eligibility rule.
+
+    Temp-file cleanup decides on modification age against its own threshold,
+    which is independent of the cache-access threshold: a file touched 40
+    minutes ago must still be removable under a 30-minute temp threshold even
+    though the 60-minute access guard would call it hot.
+    """
+    now = 2_000_000_000.0
+    monkeypatch.setattr(_deleter.time, "time", lambda: now)
+    candidate = tmp_path / "0000000000000001.bin_7.tmp"
+    candidate.write_bytes(b"cache")
+    os.utime(candidate, (now - 2400, now - 2400))
+
+    result = _deleter.delete_batch(
+        [str(candidate)],
+        False,
+        logging.getLogger("test"),
+        file_access_time_threshold_minutes=60,
+        check_access_time=check_access_time,
     )
 
     assert result == ((1, 5, [str(candidate)]) if deleted else (0, 0, []))
