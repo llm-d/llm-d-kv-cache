@@ -27,7 +27,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[ServerConfig, str]:
     """The server's config, and the log level, from the command line."""
     parser = argparse.ArgumentParser(
         prog="kvpoold",
-        description="The per-node pool server: one CPU KV-cache pool shared by the node's vLLM engines.",
+        description="The per-node pool server: one CPU KV-cache pool shared by the node's  engines.",
     )
     parser.add_argument("--pool-bytes", type=int, required=True, help="Size of the shared CPU pool.")
     parser.add_argument(
@@ -50,12 +50,12 @@ def parse_args(argv: list[str] | None = None) -> tuple[ServerConfig, str]:
     parser.add_argument(
         "--cache-policy",
         default="lru",
-        help="vLLM's cache policy for the pool: lru or arc.",
+        help="Engine's cache policy for the pool: lru or arc.",
     )
     parser.add_argument(
         "--cache-policy-module-path",
         default=None,
-        help="Module to load --cache-policy from when it is not one of vLLM's built-in policies, "
+        help="Module to load --cache-policy from when it is not one of the engie's built-in policies, "
         "e.g. my_package.my_policy.",
     )
     parser.add_argument(

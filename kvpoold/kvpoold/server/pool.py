@@ -66,7 +66,6 @@ class Pool:
         *,
         cache_policy_module_path: str | None = None,
     ) -> None:
-        self.cache_policy = cache_policy
         self.manager = CPUOffloadingManager(
             num_chunks,
             cache_policy=cache_policy,

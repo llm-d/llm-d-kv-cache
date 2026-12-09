@@ -24,16 +24,14 @@ class ClientContext:
     """One engine, from its first accepted attach."""
 
     client_id: str
-    """vLLM's engine id."""
-    scheduler: bytes | None = None
-    """The scheduler process's ZMQ identity; None until it attaches."""
+    """Engine id."""
     pins: dict[bytes, int] = field(default_factory=dict)
     """Key to the number of pins on it: committed keys, and keys being loaded; the
     client's share of the key's ref_cnt."""
     writes: set[bytes] = field(default_factory=set)
     """Keys with ref_cnt -1 the client fills."""
     requests: dict[str, ReqContext] = field(default_factory=dict)
-    """Request id to what vLLM's manager and cache policy keep for the request,
+    """Request id to what the engine's manager and cache policy keep for the request,
     and the positions of its keys."""
     load_chunk_ids: dict[str, list[int]] = field(default_factory=dict)
     """Request id to the chunk ids its commit pinned, until the request loads them.
