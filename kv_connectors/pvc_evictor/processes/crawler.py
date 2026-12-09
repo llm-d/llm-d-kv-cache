@@ -274,9 +274,9 @@ class TmpCleanup:
         """Number of discovered candidates not yet swept."""
         return len(self._pending)
 
-    def on_discovered(self, paths: list[str]):
-        """Take the temp files found in one bucket; sweep once the bound is reached."""
-        self._pending.extend(paths)
+    def on_discovered(self, path: str):
+        """Take a discovered temp file; sweep once the bound is reached."""
+        self._pending.append(path)
         if len(self._pending) >= self._chunk_size:
             self.flush()
 
@@ -358,7 +358,7 @@ def stream_cache_files_with_mapper(
     on_empty_folder_discovered: Any = None,
     folder_queue: Any = None,
     dir_cleanup_ttl_seconds: float = 0.0,
-    on_tmp_files_discovered: Any = None,
+    on_tmp_file_discovered: Any = None,
 ) -> Iterator[Path]:
     """
     Stream cache files under the collapsed FileMapper layout introduced in #585.
@@ -375,13 +375,13 @@ def stream_cache_files_with_mapper(
     Empty directories encountered along the way are offered to the folder
     cleaner via folder_queue, subject to the dir_cleanup_ttl_seconds age guard.
 
-    If on_tmp_files_discovered is given, vLLM block temp files
+    If on_tmp_file_discovered is given, vLLM block temp files
     (``<hash>.bin_<random>.tmp``) seen in the same scandir pass are reported to
     it instead of being yielded, so they never enter the disk-pressure deletion
-    queue. They are reported one bucket at a time, once that bucket's scandir
-    has been drained: the callback may unlink them straight away without racing
-    an open directory iterator, and the buffer never holds more than a single
-    bucket's worth of paths. Staleness is decided by the caller.
+    queue. Each one is reported as soon as it is seen, so the walker holds none
+    of them while it is paused at a yield. The callback may unlink it: removing
+    an entry that scandir already returned does not affect the other entries.
+    Staleness is decided by the caller.
 
     Yields Path objects.
     """
@@ -425,18 +425,14 @@ def stream_cache_files_with_mapper(
                 has_hex2_dirs = True
 
                 has_bin_files = False
-                bucket_tmp_files: list[str] = []
                 for bin_file_entry in safe_scandir(hex2_dir.path):
                     if bin_file_entry.is_file() and bin_file_entry.name.endswith(".bin"):
                         has_bin_files = True
                         yield Path(bin_file_entry.path)
-                    elif on_tmp_files_discovered is not None and is_block_tmp_file(bin_file_entry.name):
-                        # Collected, not yielded: a temp file is not a cache block,
+                    elif on_tmp_file_discovered is not None and is_block_tmp_file(bin_file_entry.name):
+                        # Reported, not yielded: a temp file is not a cache block,
                         # so it must not reach the deleter's queue or its events.
-                        bucket_tmp_files.append(bin_file_entry.path)
-
-                if bucket_tmp_files:
-                    on_tmp_files_discovered(bucket_tmp_files)
+                        on_tmp_file_discovered(bin_file_entry.path)
 
                 # A bucket holding only a stale temp file still counts as having no
                 # .bin files; it stays un-rmdir-able until temp cleanup removes the
@@ -600,7 +596,7 @@ def crawler_process(
                 on_empty_folder_discovered=on_empty_folder,
                 folder_queue=folder_queue,
                 dir_cleanup_ttl_seconds=config_dict.get("dir_cleanup_ttl_seconds", 0.0),
-                on_tmp_files_discovered=tmp_cleanup.on_discovered if tmp_cleanup else None,
+                on_tmp_file_discovered=tmp_cleanup.on_discovered if tmp_cleanup else None,
             )
 
             for file_path in admitted_files(
