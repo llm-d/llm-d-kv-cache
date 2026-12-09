@@ -62,14 +62,14 @@ def cache_with_tmp(tmp_path: Path) -> Path:
 
 def _candidates(cache: Path) -> list[str]:
     out: list[str] = []
-    list(stream_cache_files_with_mapper(cache, on_tmp_files_discovered=out.extend))
+    list(stream_cache_files_with_mapper(cache, on_tmp_file_discovered=out.append))
     return out
 
 
 class TestStreamerReportsTmpFiles:
     def test_tmp_files_go_to_the_callback_not_the_queue(self, cache_with_tmp: Path):
         seen: list[str] = []
-        yielded = list(stream_cache_files_with_mapper(cache_with_tmp, on_tmp_files_discovered=seen.extend))
+        yielded = list(stream_cache_files_with_mapper(cache_with_tmp, on_tmp_file_discovered=seen.append))
 
         assert [p.name for p in yielded] == [f"{HASH}.bin"]
         assert sorted(os.path.basename(p) for p in seen) == [f"{HASH}.bin_1.tmp", f"{HASH}.bin_2.tmp"]
@@ -83,21 +83,37 @@ class TestStreamerReportsTmpFiles:
         assert "foo.tmp" not in names
         assert f"{HASH}.bin_3.tmp.bak" not in names
 
-    def test_reported_one_bucket_at_a_time(self, tmp_path: Path):
-        """Each callback carries a single bucket, so the buffer stays bounded by a bucket."""
+    def test_walker_holds_no_tmp_files_while_paused(self, tmp_path: Path):
+        """A crawler pauses at a yield. Every temp file seen before it must already be
+        with the cleanup, so that the pause hook can remove it."""
         cache = tmp_path / "cache"
-        for bucket_name in ("de_g0", "df_g0"):
-            bucket = cache / "m_r0" / "abc" / bucket_name
-            bucket.mkdir(parents=True)
-            for i in range(3):
-                _aged(bucket / f"{HASH}.bin_{i}.tmp", age_seconds=99_999)
+        bucket = _bucket(cache)
+        for i in range(20):
+            _aged(bucket / f"{HASH}.bin_{i}.tmp", age_seconds=99_999)
+        _aged(bucket / f"{HASH}.bin", age_seconds=99_999)
+        for i in range(20, 40):
+            _aged(bucket / f"{HASH}.bin_{i}.tmp", age_seconds=99_999)
+        names = [entry.name for entry in os.scandir(bucket)]
+        seen_before_block = [n for n in names[: names.index(f"{HASH}.bin")] if n.endswith(".tmp")]
+        cleanup = TmpCleanup(
+            cache_path=cache,
+            min_age_seconds=3600,
+            batch_size=100,
+            dry_run=False,
+            logger=logger,
+            chunk_size=1000,
+        )
 
-        reported: list[list[str]] = []
-        list(stream_cache_files_with_mapper(cache, on_tmp_files_discovered=reported.append))
+        stream = stream_cache_files_with_mapper(cache, on_tmp_file_discovered=cleanup.on_discovered)
+        assert next(stream).name == f"{HASH}.bin"  # paused here
+        assert cleanup.pending == len(seen_before_block)
+        cleanup.tick()  # the pause hook
 
-        assert [len(chunk) for chunk in reported] == [3, 3]
-        for chunk in reported:
-            assert len({os.path.dirname(p) for p in chunk}) == 1
+        assert cleanup.deleted == len(seen_before_block)
+        assert not any((bucket / n).exists() for n in seen_before_block)
+        list(stream)
+        cleanup.tick()
+        assert sorted(p.name for p in bucket.iterdir()) == [f"{HASH}.bin"]
 
 
 class TestIterProbeTmpFiles:
@@ -321,7 +337,7 @@ class TestTmpCleanupBuffer:
 
         high_water = 0
         for path in paths:
-            cleanup.on_discovered([path])
+            cleanup.on_discovered(path)
             high_water = max(high_water, cleanup.pending)
 
         assert high_water < 4 + 1
@@ -337,7 +353,7 @@ class TestTmpCleanupBuffer:
         stale = _aged(bucket / f"{HASH}.bin_1.tmp", age_seconds=99_999)
         cleanup = self._cleanup(tmp_path / "cache", chunk_size=1000)
 
-        cleanup.on_discovered([str(stale)])
+        cleanup.on_discovered(str(stale))
         assert cleanup.pending == 1  # nowhere near the chunk bound
         assert stale.exists()
 
