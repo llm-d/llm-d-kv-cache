@@ -285,6 +285,24 @@ def test_get_stats_reports_the_batchs_allocation_sizes_and_clears_them(pool, a):
     assert pool.manager.allocation_sizes_in_current_batch == []
 
 
+# --- Demand -------------------------------------------------------------------
+
+
+def test_a_commit_records_no_demand(pool, a):
+    store(pool, a, "r1", [0])
+    assert commit(pool, a, "r2", 0)
+    chunk = pool.manager._policy.get(key(0))
+    assert chunk is not None and not chunk.ever_used
+
+
+def test_a_load_records_the_demand(pool, a):
+    store(pool, a, "r1", [0])
+    assert commit(pool, a, "r2", 0)
+    assert pool.prepare_load(a, "r2", [key(0)], [position(0)]) is not None
+    chunk = pool.manager._policy.get(key(0))
+    assert chunk is not None and chunk.ever_used
+
+
 # --- Sharing ----------------------------------------------------------------------
 
 

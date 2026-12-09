@@ -23,8 +23,10 @@ what:
   nothing. ``commit_hits`` pins every key a request will load, so no other
   client evicts them before this client loads them; ``release_hits`` releases
   the committed keys that were not loaded, and ``complete_load`` releases a
-  loaded one. vLLM's ``prepare_load`` is the commit's, so the chunk ids the
-  request loads are resolved once, there, and kept until it loads them.
+  loaded one. The commit takes vLLM's ``prepare_load`` pin without recording the
+  access, so the chunk ids the request loads are resolved once, there, and kept
+  until it loads them. The load records the access and the demand, so only a
+  commit the request loads is a use of the keys.
 - A write is a key with ``ref_cnt`` -1 that one client fills, from
   ``prepare_store`` until ``complete_store``.
 
@@ -38,6 +40,7 @@ keys. ``request_finished`` hands it to the manager's ``on_request_finished``.
 
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from vllm.v1.kv_offload.base import LookupResult, ReqContext, StoreTrigger
@@ -90,7 +93,10 @@ class Pool:
         client.load_chunk_ids.pop(req_id, None)
         if not keys or any(self.manager.lookup(key, context) is not LookupResult.HIT for key in keys):
             return False
-        spec = self.manager.prepare_load(keys, context)
+        # The pin only: the commit is not the request's access. The load is, and
+        # its ``prepare_load`` records it, so a commit the request never loads
+        # does not raise the keys' recency.
+        spec = self.manager._prepare_load(keys, context, record_access=False)
         assert isinstance(spec, CPULoadStoreSpec)
         client.load_chunk_ids[req_id] = spec.chunk_ids.tolist()
         for key in keys:
@@ -108,11 +114,20 @@ class Pool:
         the client holds no pin for one of the times a key is named.
 
         The commit pinned every chunk, and a pinned chunk keeps its chunk id
-        until it is evicted, so the ids it resolved still name these keys."""
+        until it is evicted, so the ids it resolved still name these keys. The
+        request's access and the demand are recorded here, when it loads them, and
+        not at its commit: a commit whose keys the request never loads is not a use."""
         if any(client.pins.get(key, 0) < count for key, count in Counter(keys).items()):
             return None
-        self._req_context(client, req_id, keys, positions)
-        return client.load_chunk_ids.pop(req_id, None)
+        context = self._req_context(client, req_id, keys, positions)
+        chunk_ids = client.load_chunk_ids.pop(req_id, None)
+        if chunk_ids is not None:
+            # As vLLM's prepare_load records it for a load.
+            self.manager._record_request_cache_access(keys, context, reused_keys=keys)
+            # One engine's load is a peer demand on the chunk another engine
+            # stored, which is what ``on_demand`` records.
+            self.manager.on_demand(keys, monotonic())
+        return chunk_ids
 
     def complete_load(self, client: ClientContext, keys: Iterable[OffloadKey]) -> None:
         """vLLM's complete_load: each key's pin is released."""
