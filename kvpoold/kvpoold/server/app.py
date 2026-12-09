@@ -15,7 +15,7 @@
 """The pool server's request loop.
 
 One thread serves every engine on the node through one ROUTER socket. Each
-engine process has a DEALER to it. As in vLLM's CPU EC connector, a message
+engine process has a DEALER to it. A message
 arrives as the sender's identity (routing id), an empty delimiter and one msgpack payload,
 and a reply goes back the same way.
 
@@ -88,8 +88,8 @@ class KVPooldServer:
             len(self.region.segments),
         )
         self._client_id_by_identity: dict[bytes, str] = {}
-        """Each attached scheduler's routing id (zmq identity), to its client id.
-        A GPU worker sends nothing after its attach, so it has no entry."""
+        """Each client's request-sending connection's routing id (zmq identity), to
+        the client id. A GPU worker sends nothing after its attach, so it has no entry."""
 
         self._zmq_ctx = zmq.Context()
         self._router = make_zmq_socket(self._zmq_ctx, config.address, zmq.ROUTER, bind=True, linger=0)
@@ -215,8 +215,7 @@ class KVPooldServer:
             case ReleaseHits():
                 pool.release_hits(client, message.hits)
             case Leave():
-                if client.scheduler is not None:
-                    self._client_id_by_identity.pop(client.scheduler, None)
+                self._forget_identity(client.client_id)
                 pool.detach_client(client.client_id)
                 logger.info("%s left", client.client_id)
         return None
@@ -239,12 +238,19 @@ class KVPooldServer:
                 f"{self.region.kv_bytes_per_chunk} bytes (kvpoold's --kv-bytes-per-chunk)"
             )
 
-        context = self.pool.attach_client(msg.client_id)
+        self.pool.attach_client(msg.client_id)
         if msg.rank is None:
-            if context.scheduler is not None:
-                self._client_id_by_identity.pop(context.scheduler, None)
-            context.scheduler = identity
+            self._forget_identity(msg.client_id)
             self._client_id_by_identity[identity] = msg.client_id
 
         logger.info("Attached %s (rank %s)", msg.client_id, msg.rank)
         return AttachOk(call_id=msg.call_id, region=self.region)
+
+    def _forget_identity(self, client_id: str) -> None:
+        """Stop serving requests on the client's connection, so a new one may
+        take over: the client drops the earlier connection when it attaches again."""
+        # A node has a handful of engines, so rebuilding the map is cheaper to
+        # keep right than a reverse map kept only for an O(1) removal.
+        self._client_id_by_identity = {
+            identity: served for identity, served in self._client_id_by_identity.items() if served != client_id
+        }

@@ -33,7 +33,7 @@ from kvpoold.api.v1 import FromServer, ToServer
 
 logger = logging.getLogger(__name__)
 
-# The heartbeat vLLM's CPU EC connector uses for its producers: a server that stops
+# The heartbeat. a server that stops
 # answering is disconnected within the timeout, even if its socket stays open.
 HEARTBEAT_IVL_MS = 2000
 HEARTBEAT_TIMEOUT_MS = 4000

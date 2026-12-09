@@ -33,11 +33,11 @@ from kvpoold.api.v1.region import ShmFileRegion
 
 PROTOCOL_VERSION = 1
 
-# vLLM's OffloadKey: the block hash followed by the KV cache group index.
+# OffloadKey: the block hash followed by the KV cache group index.
 OffloadKey = bytes
 
 LookupResult = Literal["miss", "hit", "hit_pending", "retry"]
-"""vLLM's LookupResult, by name. The server does not answer "retry": the engine's
+"""Engine's LookupResult, by name. The server does not answer "retry": the engine's
 client does, for a key whose answer it does not have yet."""
 
 
@@ -60,7 +60,7 @@ class Attach(_Call):
 
     version: int
     client_id: str
-    """vLLM's engine id."""
+    """Engine id."""
     rank: int | None
     """The GPU worker's rank; None for the scheduler."""
     kv_bytes_per_chunk: int
@@ -77,7 +77,7 @@ class Lookup(_Call):
 
 
 class CommitHits(_Call):
-    """vLLM's ``commit_hits``: every key the request's load will read. Either every
+    """Engine's ``commit_hits``: every key the request's load will read. Either every
     key is readable and pinned for the request, or none is pinned. No access is
     recorded until the request loads the keys."""
 
@@ -92,8 +92,8 @@ class PrepareLoad(_Call):
     req_id: str
     keys: list[OffloadKey]
     positions: list[int | None]
-    """Each key's end-token position, from the request's context in vLLM; None
-    when it has none. vLLM's cache policies order a request's keys by it."""
+    """Each key's end-token position, from the request's context in the engine; None
+    when it has none. The engine's cache policies order a request's keys by it."""
 
 
 class PrepareStore(_Call):
@@ -117,7 +117,7 @@ class CompletedTransfer(msgspec.Struct, kw_only=True, frozen=True, array_like=Tr
 
 
 class CompleteTransfers(_Message):
-    """vLLM's ``on_step_end``: the jobs the engine's workers finished since the
+    """Engine's ``on_step_end``: the jobs the engine's workers finished since the
     last one, in the order they were reported. A load's pins are released; a
     store's chunks become readable, or are dropped when it failed."""
 
@@ -125,7 +125,7 @@ class CompleteTransfers(_Message):
 
 
 class RequestFinished(_Message):
-    """vLLM's ``on_request_finished``: the cache policy applies the request's
+    """Engine's ``on_request_finished``: the cache policy applies the request's
     accesses, which the pool server recorded from its calls."""
 
     req_id: str
@@ -172,7 +172,7 @@ class Committed(_Call):
 
 
 class NotCommitted(_Call):
-    """A key of a CommitHits is no longer readable, so none was pinned. vLLM's
+    """A key of a CommitHits is no longer readable, so none was pinned. Engine's
     ``commit_hits`` returns None, and the engine computes the tokens instead."""
 
 
@@ -189,13 +189,13 @@ class StoreSpec(_Call):
     keys_to_store: list[OffloadKey]
     chunk_ids: list[int]
     keys_to_retry: list[OffloadKey]
-    """vLLM's ``keys_to_retry``: the offered keys the pool had no room for. Within
+    """Engine's ``keys_to_retry``: the offered keys the pool had no room for. Within
     a KV cache group, they are the offered keys from the first one that did not
     fit on, by position, including keys that are already stored."""
 
 
 class NoSpace(_Call):
-    """No chunks for a PrepareStore: the pool cannot evict enough. vLLM's
+    """No chunks for a PrepareStore: the pool cannot evict enough. Engine's
     ``prepare_store`` returns None."""
 
 

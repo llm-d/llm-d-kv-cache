@@ -151,7 +151,7 @@ class KVPooldClient:
         """One key of one request. It pins nothing, and never waits on the server.
 
         A key the request has not looked up is asked about, and answers "retry"
-        until its reply arrives. "retry" is vLLM's "ask again next step", so the
+        until its reply arrives. "retry" is the engine's "ask again next step", so the
         scheduler comes back for it. The answer is kept until the request
         finishes, so looking the key up again sends nothing, except for
         "hit_pending": the key is asked about again, until it is readable.
