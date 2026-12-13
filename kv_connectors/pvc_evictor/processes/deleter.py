@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import multiprocessing
+import multiprocessing.queues
 import os
 import re
 import subprocess
@@ -390,6 +391,9 @@ def deleter_process(
     except Exception as e:
         logger.exception(f"Deleter P{process_num} error: {e}")
     finally:
+        if shutdown_event.is_set() and isinstance(folder_queue, multiprocessing.queues.Queue):
+            # The folder cleaner stops too, so do not wait at exit for it to read.
+            folder_queue.cancel_join_thread()
         logger.info(
             f"Deleter P{process_num} stopping - deleted {total_files_deleted} files, "
             f"{total_bytes_freed / (1024**3):.2f}GB"
