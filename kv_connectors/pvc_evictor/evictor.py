@@ -295,8 +295,9 @@ class PVCEvictor:
                 # Check if processes are still alive. This runs on every loop
                 # iteration so that a steady stream of results (for example,
                 # deleter progress during deletion) cannot starve it.
+                # Once shutdown has begun, a child that exited did not die.
                 current_time = time.time()
-                if current_time - last_health_check_time >= PROCESS_HEALTH_CHECK_INTERVAL_SECONDS:
+                if self.running and current_time - last_health_check_time >= PROCESS_HEALTH_CHECK_INTERVAL_SECONDS:
                     last_health_check_time = current_time
                     activator_process_num = self.config.num_crawler_processes + 1
                     if not activator_process_obj.is_alive():
