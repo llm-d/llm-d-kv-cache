@@ -31,7 +31,35 @@ const (
 	eventTagBlockStored      = "BlockStored"
 	eventTagBlockRemoved     = "BlockRemoved"
 	eventTagAllBlocksCleared = "AllBlocksCleared"
+
+	// mapEventTagKey is the key holding the event tag in map-encoded events.
+	mapEventTagKey = "type"
 )
+
+// isMsgpackMap reports whether b starts with a msgpack map header
+// (fixmap, map16 or map32).
+func isMsgpackMap(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	c := b[0]
+	return (c >= 0x80 && c <= 0x8f) || c == 0xde || c == 0xdf
+}
+
+// checkRequiredMapKeys returns an error if a map-encoded event lacks any of
+// the given keys. It is the map counterpart of a minimum array length check.
+func checkRequiredMapKeys(rawEventBytes []byte, eventName string, required []string) error {
+	var fields map[string]any
+	if err := msgpack.Unmarshal(rawEventBytes, &fields); err != nil {
+		return fmt.Errorf("failed to decode %s event: %w", eventName, err)
+	}
+	for _, key := range required {
+		if _, exists := fields[key]; !exists {
+			return fmt.Errorf("%s event is missing required field %q", eventName, key)
+		}
+	}
+	return nil
+}
 
 // parseTopic extracts pod ID and model name from the topic format "kv@<pod-id>@<model-name>".
 //
@@ -71,23 +99,38 @@ func getHashAsUint64(raw any) (uint64, error) {
 }
 
 // decodeEvent decodes a single msgpack event, extracts the tag, and dispatches to the appropriate converter.
+// The event may be a positional array with the tag at index 0, or a field-name
+// map with the tag under the "type" key (msgspec tag=True without array_like).
 // Used by SGLang adapter. The vLLM adapter uses its own single-pass []any decoder.
 func decodeEvent(
 	rawEventBytes []byte,
 	converters map[string]func([]byte) (kvevents.GenericEvent, error),
 ) (kvevents.GenericEvent, error) {
-	var taggedUnion []any
+	var taggedUnion any
 	if err := msgpack.Unmarshal(rawEventBytes, &taggedUnion); err != nil {
 		return nil, fmt.Errorf("failed to decode tagged union: %w", err)
 	}
 
-	if len(taggedUnion) < 1 {
-		return nil, fmt.Errorf("malformed tagged union: no tag")
+	var rawTag any
+	switch ev := taggedUnion.(type) {
+	case []any:
+		if len(ev) < 1 {
+			return nil, fmt.Errorf("malformed tagged union: no tag")
+		}
+		rawTag = ev[0]
+	case map[string]any:
+		t, exists := ev[mapEventTagKey]
+		if !exists {
+			return nil, fmt.Errorf("map-encoded event is missing the %q tag", mapEventTagKey)
+		}
+		rawTag = t
+	default:
+		return nil, fmt.Errorf("event is neither an array nor a map: %T", taggedUnion)
 	}
 
-	tag, ok := taggedUnion[0].(string)
+	tag, ok := rawTag.(string)
 	if !ok {
-		return nil, fmt.Errorf("event tag is not a string: %T", taggedUnion[0])
+		return nil, fmt.Errorf("event tag is not a string: %T", rawTag)
 	}
 
 	converter, exists := converters[tag]
