@@ -1,0 +1,200 @@
+# An engine that offloads to the node's kvpoold, next to the DaemonSet in
+# kvpoold/deploy/daemonset.yaml. It serves one model and its KV chunks are hits
+# for every other engine on the node.
+#
+# It must run on a node that runs kvpoold: both mount that node's /dev/shm at
+# /host-shm. Label the node so the DaemonSet runs there:
+#
+#   oc label node <node> node.llm-d/kvpoold=true
+#
+# The two pods share a group (gid 0 here), which is how an engine opens the
+# socket (0770) and the region's files (0660) that kvpoold created. Every engine
+# on the node must keep the same group, and the same PYTHONHASHSEED, model and
+# layout as the others: the pool is one namespace of interchangeable chunks.
+#
+# The pod installs vLLM at the commit kvpoold is tested with (see
+# docs/upstream-versions.md), then the kvpoold package, then serves. Both sides
+# must run the same vLLM: they split the region into the same segment files.
+#
+# The kvpoold package comes from the git tag KVPOOLD_REF names, which is the
+# release of the same version as the server's image in daemonset.yaml.
+#
+# Apply service-account.yaml first: the pod below runs as that ServiceAccount.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-engine
+  labels:
+    app.kubernetes.io/name: vllm
+    app.kubernetes.io/component: engine
+spec:
+  replicas: 1
+  # A node with one GPU has room for one engine: a rolling update would wait for
+  # the new pod to take the GPU the old one holds, and never finish. A recreate
+  # stops the old engine first. That costs the pool the old engine's pins if it
+  # is killed at the end of its termination grace period without sending Leave,
+  # which holds those chunks until the server restarts (README, Limits).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vllm
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vllm
+        app.kubernetes.io/component: engine
+    spec:
+      # The ServiceAccount in service-account.yaml, which both pods name. On
+      # OpenShift its SCC grants the hostPath mount and the spc_t type
+      # (openshift-scc.yaml). On another cluster the namespace's Pod Security
+      # level must admit the same three things; see docs/deployment.md.
+      serviceAccountName: kvpoold
+      # As on kvpoold: neither pod gets Kubernetes API access.
+      automountServiceAccountToken: false
+      # Run only where kvpoold runs, on the node this pod's /dev/shm is.
+      nodeSelector:
+        node.llm-d/kvpoold: "true"
+      # Tolerate the GPU nodes' taints, e.g.:
+      # tolerations:
+      #   - key: nvidia.com/gpu
+      #     operator: Exists
+      #     effect: NoSchedule
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        # spc_t is what can create and open files in the host's /dev/shm, whose
+        # own type is tmpfs_t. Nodes without SELinux ignore it.
+        seLinuxOptions:
+          type: spc_t
+      containers:
+        - name: vllm
+          # A GPU image, unlike kvpoold's. vLLM publishes no image built from
+          # the commit kvpoold runs, so this one only supplies the GPU stack:
+          # the pinned wheel below is installed over it with --no-deps, which
+          # works only where torch matches: the wheel's commit and this release
+          # both require torch 2.14.0. A release tag, since nightly tags are
+          # pruned. Choose another release whose torch is the wheel's.
+          image: docker.io/vllm/vllm-openai:v0.35.0
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-c"]
+          args:
+            # The script comes first: `bash -c` reads its command string from
+            # the first argument, and an empty one there runs nothing. The empty
+            # string after the script is $0, so that every container argument
+            # that follows reaches "$@" and is passed on to `vllm serve`.
+            - |
+              set -euo pipefail
+
+              # The vLLM the pool server runs (docs/upstream-versions.md).
+              pip install --no-deps --quiet \
+                "https://wheels.vllm.ai/2bb7eba33984ce19999b3118142b1a32b2f2cb37/vllm-0.35.0rc1.dev110%2Bg2bb7eba33-cp38-abi3-manylinux_2_28_x86_64.whl"
+
+              # The kvpoold package, which registers KVPooldOffloadingSpec with
+              # vLLM.
+              pip install --no-deps --quiet \
+                "https://github.com/llm-d/llm-d-kv-cache/archive/${KVPOOLD_REF}.zip#subdirectory=kvpoold"
+
+              python3 - <<'EOF'
+              from importlib.metadata import entry_points
+
+              import vllm
+
+              assert "2bb7eba33" in vllm.__version__, f"vLLM {vllm.__version__} is not the commit kvpoold runs"
+              assert "kvpoold" in [e.name for e in entry_points(group="vllm.general_plugins")]
+              import kvpoold.adapters.vllm.spec  # noqa: F401
+              print("vLLM", vllm.__version__, "- KVPooldOffloadingSpec registered")
+              EOF
+
+              exec vllm serve "$MODEL" \
+                --kv-transfer-config '{
+                  "kv_connector": "OffloadingConnector",
+                  "kv_role": "kv_both",
+                  "kv_connector_extra_config": {
+                    "spec_name": "KVPooldOffloadingSpec",
+                    "canonical_layout": true,
+                    "kvpoold_address": "ipc:///host-shm/kvpoold.sock"
+                  }}' \
+                "$@"
+            # $0 for the script above.
+            - ""
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            # The model to serve. Every engine on the node must serve the same
+            # one: the pool is one namespace of interchangeable chunks. Its
+            # chunks are 2097152 bytes at the default block size, the
+            # --kv-bytes-per-chunk in daemonset.yaml; another model needs
+            # another one (docs/deployment.md, The chunk size).
+            - name: MODEL
+              value: meta-llama/Llama-3.1-8B-Instruct
+            # The git ref of llm-d/llm-d-kv-cache whose kvpoold/ is installed:
+            # the release tag of the server's version (docs/deployment.md,
+            # Images). Any other tag or commit works too.
+            - name: KVPOOLD_REF
+              value: kvpoold-v0.1.0
+            # Every engine on the node must use the same seed, or their keys
+            # differ and no engine hits another's chunks.
+            - name: PYTHONHASHSEED
+              value: "0"
+            # Everything vLLM writes, under the emptyDir at /work: the weights,
+            # the tokenizer, the torch and triton caches. HOME is set because
+            # the image runs as root, whose home is not writable on OpenShift.
+            - name: HF_HOME
+              value: /work/hf
+            - name: HOME
+              value: /work
+            - name: XDG_CACHE_HOME
+              value: /work/cache
+            - name: TRITON_CACHE_DIR
+              value: /work/cache/triton
+            # The model above is gated: create the Secret first, with
+            # `oc create secret generic hf-token --from-literal=HF_TOKEN=<token>`.
+            # It is optional so that a public model needs none.
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: HF_TOKEN
+                  optional: true
+          resources:
+            limits:
+              cpu: "32"
+              memory: 64Gi
+              nvidia.com/gpu: 1
+            requests:
+              cpu: "8"
+              memory: 24Gi
+              nvidia.com/gpu: 1
+          securityContext:
+            # The image runs as root, which is in group 0, the group of
+            # kvpoold's socket and region files. An engine outside that group
+            # cannot connect, and serves without the pool.
+            runAsUser: 0
+            runAsGroup: 0
+            # cudaHostRegister() of the mapped region: the copy into the pool
+            # needs the pages locked.
+            capabilities:
+              add: ["IPC_LOCK"]
+          volumeMounts:
+            # The pool's socket (0770) and the region's files (0660).
+            - name: host-shm
+              mountPath: /host-shm
+            # vLLM's own GPU KV cache, private to this engine.
+            - name: dshm
+              mountPath: /dev/shm
+            - name: work
+              mountPath: /work
+      volumes:
+        - name: host-shm
+          hostPath:
+            path: /dev/shm
+            type: Directory
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+        - name: work
+          emptyDir: {}

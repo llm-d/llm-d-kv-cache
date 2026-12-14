@@ -2,7 +2,10 @@
 # engines reach it through the socket in the host's /dev/shm and map the
 # region's files from the same directory, so every engine pod mounts the same
 # hostPath at the same /host-shm path and runs the same vLLM. The full
-# contract, including the OpenShift SCC, is in docs/deployment.md.
+# contract, including the OpenShift SCC, is in docs/deployment.md; an engine is
+# in engine-example.yaml beside this file.
+#
+# Apply service-account.yaml first: the pod below runs as that ServiceAccount.
 
 apiVersion: apps/v1
 kind: DaemonSet
@@ -26,11 +29,14 @@ spec:
         app.kubernetes.io/name: kvpoold
         app.kubernetes.io/component: pool-server
     spec:
+      # The ServiceAccount in service-account.yaml, which both pods name. On
+      # OpenShift its SCC grants the hostPath mount and the spc_t type
+      # (openshift-scc.yaml); on any other cluster it grants nothing, because
+      # the pod uses nothing the cluster restricts.
+      serviceAccountName: kvpoold
       # The server talks to engines over the socket, not the network, and
       # needs no Kubernetes API access.
       automountServiceAccountToken: false
-      # On OpenShift, run it under a service account that may use an SCC
-      # allowing hostPath volumes and the spc_t SELinux type, e.g. privileged.
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -52,14 +58,16 @@ spec:
       #     effect: NoSchedule
       containers:
         - name: kvpoold
-          # docker build -f kvpoold/Dockerfile -t ghcr.io/llm-d/kvpoold:dev kvpoold/
-          image: ghcr.io/llm-d/kvpoold:dev
-          imagePullPolicy: Always
+          # The version this manifest is written for. ci-release.yaml publishes
+          # it from the git tag `kvpoold-v0.1.0`, and `make docker-build` builds
+          # it locally under the same image tag (docs/deployment.md, Images).
+          image: ghcr.io/llm-d/kvpoold:v0.1.0
+          imagePullPolicy: IfNotPresent
           args:
             - --pool-bytes
             - "68719476736" # 64 GiB; the node's /dev/shm must have room for it
             - --kv-bytes-per-chunk
-            - "2097152" # an example: set the engines' chunk size; see docs/deployment.md
+            - "2097152" # Llama-3.1-8B in bf16, which engine-example.yaml serves; see docs/deployment.md
             - --address
             - ipc:///host-shm/kvpoold.sock # each engine's kvpoold_address
             - --region-dir

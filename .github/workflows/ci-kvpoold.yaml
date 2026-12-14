@@ -15,7 +15,6 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run it replaces.
 concurrency:
   group: ci-kvpoold-${{ github.ref }}
   cancel-in-progress: true
@@ -44,3 +43,51 @@ jobs:
       - name: Install kvpoold
         run: uv pip install --system -e ".[dev]" --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}"
       - run: pytest tests/ -v
+
+  # The manifests are applied by hand, on a cluster this job does not have, so
+  # their schemas are all that is checked, by the same target a developer runs.
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # The Makefile's own target needs both of these; setup-python gives the
+      # interpreter, not the packages.
+      - run: pip install pyyaml
+      - name: Install kubeconform
+        run: |
+          version=v0.6.7
+          url="https://github.com/yannh/kubeconform/releases/download/${version}/kubeconform-linux-amd64.tar.gz"
+          curl -sSLo /tmp/kubeconform.tar.gz "${url}"
+          echo "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  /tmp/kubeconform.tar.gz" \
+            | sha256sum --check --strict
+          # The runner's /usr/local/bin is root-owned, so this needs sudo.
+          sudo tar -xzf /tmp/kubeconform.tar.gz -C /usr/local/bin kubeconform
+          kubeconform -v
+      - name: Check the deploy manifests
+        working-directory: kvpoold
+        run: make manifests
+
+  # The DaemonSet names this image; without a build, nothing produces it. This
+  # job only checks that it builds: it never pushes. ci-release.yaml publishes
+  # the version the DaemonSet names, from a git tag, so every image a node
+  # pulls comes from a release (docs/deployment.md, Images).
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the server image
+        uses: docker/build-push-action@v7
+        with:
+          # kvpoold/ is the build context: the Dockerfile copies only from it.
+          context: kvpoold
+          file: kvpoold/Dockerfile
+          push: false
+          # Not arm64: the vLLM wheel the Dockerfile installs from
+          # wheels.vllm.ai is x86_64 only (docs/upstream-versions.md).
+          platforms: linux/amd64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

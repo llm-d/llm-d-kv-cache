@@ -33,11 +33,13 @@ vllm serve <model> --kv-transfer-config '{
 
 The engine sets no pool size and no region location; both come from the server. The server's `--kv-bytes-per-chunk` must be the engines' chunk size: an engine with another one serves without the pool, and its log names its size. Every flag and key is in [docs/deployment.md](docs/deployment.md).
 
+On Kubernetes, `deploy/` has the manifests: the ServiceAccount both pods run as, a DaemonSet for the server, an engine next to it, and the OpenShift permissions the ServiceAccount needs. See [docs/deployment.md](docs/deployment.md).
+
 ## Docs
 
 - [docs/architecture.md](docs/architecture.md): the pool and its region, pins and writes, engines without the pool, start and stop, logging.
 - [docs/api.md](docs/api.md): the messages between engines and the server, and the messages of one engine step.
-- [docs/deployment.md](docs/deployment.md): running `kvpoold` as a DaemonSet, its flags, and configuring an engine.
+- [docs/deployment.md](docs/deployment.md): running both on Kubernetes, the flags, and configuring an engine.
 - [docs/upstream-versions.md](docs/upstream-versions.md): the vLLM that kvpoold is tested with, and what it uses from it.
 
 ## Layout
@@ -46,6 +48,7 @@ The engine sets no pool size and no region location; both come from the server. 
 - `kvpoold/client/`: one engine process's side of the protocol, independent of the engine: `KVPooldClient`, over the DEALER transport in `session.py`.
 - `kvpoold/adapters/vllm/`: the vLLM adapter: `KVPooldOffloadingSpec` (`spec.py`), the `KVPooldOffloadingManager` over `KVPooldClient` (`manager.py`), and the `vllm.general_plugins` registration (`plugin.py`).
 - `kvpoold/server/`: the server: the CLI and `ServerConfig`, the request loop (`app.py`), the records (`pool.py`), the engines' state (`clients.py`), and the region (`region.py`).
+- `deploy/`: the Kubernetes manifests: `service-account.yaml`, `daemonset.yaml`, `engine-example.yaml`, and `openshift-scc.yaml`.
 - `tests/`: unit tests, by package.
 
 ## Limits

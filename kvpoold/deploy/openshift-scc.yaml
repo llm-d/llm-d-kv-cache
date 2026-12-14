@@ -1,0 +1,104 @@
+# OpenShift: the permission that lets kvpoold and the engines run.
+#
+# This file is OpenShift only. On every cluster, apply the ServiceAccount in
+# service-account.yaml first, since both pods name it:
+#
+#   oc apply -f kvpoold/deploy/service-account.yaml
+#   oc apply -f kvpoold/deploy/openshift-scc.yaml   # OpenShift only
+#   oc apply -f kvpoold/deploy/daemonset.yaml
+#   oc apply -f kvpoold/deploy/engine-example.yaml
+#
+# Two things in the SCC are required, and no built-in SCC allows both:
+#
+# - hostPath volumes, to mount the host's /dev/shm.
+# - The spc_t SELinux type, which a container can only create files in, and open
+#   files from, the host's /dev/shm (tmpfs_t). A container's default type,
+#   container_t, is denied.
+#
+# Applying this file needs cluster-admin: an SCC is a cluster-scoped resource,
+# and a ClusterRole may only be created by someone allowed to grant its verbs.
+
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: kvpoold
+  labels:
+    app.kubernetes.io/name: kvpoold
+    app.kubernetes.io/component: permissions
+# Reads above OpenShift's built-in SCCs, so this one is selected rather than
+# tied with `privileged` and settled by admission order.
+priority: 10
+# The DaemonSet mounts the host's /dev/shm; an engine pod does the same.
+allowHostDirVolumePlugin: true
+# Only the volume types the pods declare: hostPath for /dev/shm, emptyDir for
+# the engine's scratch space, and projected, which Kubernetes adds to every pod
+# for its ServiceAccount token. A pod in this namespace that mounts a ConfigMap
+# or a Secret as files is rejected until its type is listed here.
+volumes:
+  - hostPath
+  - emptyDir
+  - projected
+# The pods set the SELinux type to spc_t and the SCC does not choose one, so
+# both the type and the level are the pod's.
+seLinuxContext:
+  type: RunAsAny
+# kvpoold runs as the image's uid 65532 and gid 0, and engine pods may run as
+# root (as vllm/vllm-openai ships). Neither may be picked by the SCC, which
+# would give the pods a group kvpoold's 0660 files are not open to.
+runAsUser:
+  type: RunAsAny
+supplementalGroups:
+  type: RunAsAny
+fsGroup:
+  type: RunAsAny
+# A file created by one pod is opened by another pod of another namespace
+# through the group they share, so the pods' group is not checked either.
+requiredDropCapabilities: []
+# The engine locks the mapped region's pages with cudaHostRegister(), which
+# needs IPC_LOCK. A capability left out here is rejected, not dropped.
+allowedCapabilities:
+  - IPC_LOCK
+allowPrivilegeEscalation: false
+# Both pods set seccompProfile: RuntimeDefault. An SCC without this list admits
+# no seccomp profile at all, and rejects the pods for setting one.
+seccompProfiles:
+  - runtime/default
+allowHostNetwork: false
+allowHostPorts: false
+allowHostPID: false
+allowHostIPC: false
+readOnlyRootFilesystem: false
+---
+# OpenShift generates system:openshift:scc:<name> only for its own SCCs, so a
+# custom SCC needs the ClusterRole that OpenShift would otherwise generate: the
+# use verb, on this one SCC.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kvpoold-scc
+  labels:
+    app.kubernetes.io/name: kvpoold
+    app.kubernetes.io/component: permissions
+rules:
+  - apiGroups: ["security.openshift.io"]
+    resources: ["securitycontextconstraints"]
+    verbs: ["use"]
+    resourceNames: ["kvpoold"]
+---
+# Admission checks an SCC against the user a pod runs as, which is the
+# ServiceAccount in the pod's own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kvpoold-scc
+  labels:
+    app.kubernetes.io/name: kvpoold
+    app.kubernetes.io/component: permissions
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kvpoold-scc
+subjects:
+  - kind: ServiceAccount
+    name: kvpoold
+    # Its own namespace, wherever this file is applied.

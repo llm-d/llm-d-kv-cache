@@ -15,6 +15,9 @@ permissions:
 
 jobs:
   docker-build-and-push:
+    # A `kvpoold-v<version>` release belongs to the kvpoold job below. This job
+    # would publish the repository's image under that tag, and under `latest`.
+    if: ${{ !startsWith(github.event.release.tag_name, 'kvpoold-v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -58,3 +61,67 @@ jobs:
         uses: ./.github/actions/trivy-scan
         with:
           image: ghcr.io/${{ github.repository_owner }}/${{ steps.version.outputs.project_name }}:${{ steps.tag.outputs.tag }}
+
+  # The pool server's image, which kvpoold/deploy/daemonset.yaml pulls. A job of
+  # its own because it builds a different Dockerfile in a different context, and
+  # publishes under its own name.
+  #
+  # It is keyed to its own tags, `kvpoold-v<version>`, not to the repository's:
+  # the repository's `v<version>` tags number 33 already, and its next one
+  # publishes kvpoold under a version this manifest never names. The job skips
+  # every other event. A pushed tag and a published release both have
+  # `github.ref` set to `refs/tags/<tag>`.
+  kvpoold-build-and-push:
+    if: startsWith(github.ref, 'refs/tags/kvpoold-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+
+      # kvpoold-v1.2.3 publishes image tag v1.2.3. Every file that names the image
+      # must name that tag, or the job stops before it builds.
+      - name: Check the files that name the image
+        id: tag
+        run: |
+          tag="${GITHUB_REF##refs/tags/kvpoold-}"
+          daemonset="$(sed -n 's|^ *image: ghcr.io/llm-d/kvpoold:||p' kvpoold/deploy/daemonset.yaml)"
+          makefile="$(sed -n 's|^TAG ?= ||p' kvpoold/Makefile)"
+          engine="$(grep -A1 'name: KVPOOLD_REF' kvpoold/deploy/engine-example.yaml | sed -n 's|^ *value: kvpoold-||p')"
+          fail=0
+          if [[ "${engine}" != "${tag}" ]]; then
+            echo "::error file=kvpoold/deploy/engine-example.yaml::KVPOOLD_REF is 'kvpoold-${engine}', not 'kvpoold-${tag}'"
+            fail=1
+          fi
+          if [[ "${daemonset}" != "${tag}" ]]; then
+            echo "::error file=kvpoold/deploy/daemonset.yaml::names image tag '${daemonset}', not '${tag}'"
+            fail=1
+          fi
+          if [[ "${makefile}" != "${tag}" ]]; then
+            echo "::error file=kvpoold/Makefile::TAG is '${makefile}', not '${tag}'"
+            fail=1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          exit "${fail}"
+        shell: bash
+
+      - name: Build and push image
+        uses: ./.github/actions/docker-build-and-push
+        with:
+          tag: ${{ steps.tag.outputs.tag }}
+          image-name: kvpoold
+          registry: ghcr.io/${{ github.repository_owner }}
+          github-token: ${{ secrets.GHCR_TOKEN }}
+          context: kvpoold
+          # Relative to the repository root, not to the context: the action runs
+          # `docker buildx build -f` from there, so `Dockerfile` would build the
+          # repository's own image.
+          dockerfile: kvpoold/Dockerfile
+          # Not arm64: the vLLM wheel the Dockerfile installs from
+          # wheels.vllm.ai is x86_64 only (docs/upstream-versions.md).
+          platform: linux/amd64
+
+      - name: Run Trivy scan
+        uses: ./.github/actions/trivy-scan
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/kvpoold:${{ steps.tag.outputs.tag }}
