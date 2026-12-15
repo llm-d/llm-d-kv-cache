@@ -44,15 +44,27 @@ func parseTopic(topic string) (string, string) {
 	return topic, ""
 }
 
-// getHashAsUint64 converts engine hash formats (uint64, int64, or []byte) to uint64.
+// getHashAsUint64 converts integer and byte-string engine hashes to uint64.
 // This handles both legacy uint64 hashes and new []byte hashes by taking
 // the last 8 bytes and interpreting them as a big-endian integer.
 func getHashAsUint64(raw any) (uint64, error) {
 	switch val := raw.(type) {
+	// Python msgpack uses the shortest encoding for non-negative hashes.
+	// Positive fixints decode as int8, larger values as unsigned integers.
+	case int8:
+		if val < 0 {
+			return 0, fmt.Errorf("negative block hash: %d", val)
+		}
+		return uint64(val), nil
+	case uint8:
+		return uint64(val), nil
+	case uint16:
+		return uint64(val), nil
+	case uint32:
+		return uint64(val), nil
 	case uint64:
 		return val, nil
 	case int64:
-		// msgpack can decode small integers as int64
 		//nolint:gosec // int64 to uint64 conversion is safe here
 		return uint64(val), nil
 	case []byte:
