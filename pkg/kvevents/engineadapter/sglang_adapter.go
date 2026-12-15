@@ -17,6 +17,7 @@ limitations under the License.
 package engineadapter
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -84,13 +85,17 @@ func (s *SGLangAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, 
 		return "", "", kvevents.EventBatch{}, fmt.Errorf("failed to decode SGLang event batch: %w", err)
 	}
 
-	genericEvents := make([]kvevents.GenericEvent, len(batch.Events))
-	for i, rawEventBytes := range batch.Events {
+	genericEvents := make([]kvevents.GenericEvent, 0, len(batch.Events))
+	for _, rawEventBytes := range batch.Events {
 		genericEvent, err := decodeEvent(rawEventBytes, s.eventConverters)
+		if errors.Is(err, errOwnedByOtherBackend) {
+			// Published by a storage backend this consumer does not know.
+			continue
+		}
 		if err != nil {
 			return "", "", kvevents.EventBatch{}, fmt.Errorf("failed to decode SGLang event: %w", err)
 		}
-		genericEvents[i] = genericEvent
+		genericEvents = append(genericEvents, genericEvent)
 	}
 
 	eventBatch := kvevents.EventBatch{
@@ -132,6 +137,29 @@ type msgpackSGLangBlockRemovedEvent struct {
 	Medium      *string  `msgpack:"medium,omitempty"`
 }
 
+// sglangEventOwnership holds the ownership field of a map-encoded BlockStored
+// or BlockRemoved event. SGLang leaves it unset (or null) for blocks in its own
+// GPU/host memory; a publishing storage backend names itself there, and
+// consumers that do not know that owner must skip the event.
+type sglangEventOwnership struct {
+	Ownership *string `msgpack:"ownership"`
+}
+
+// errOwnedByOtherBackend marks an event ParseMessage skips because a storage
+// backend published it.
+var errOwnedByOtherBackend = errors.New("event is owned by a storage backend")
+
+// ownedByOtherBackend reports whether a map-encoded event names an owner. The
+// adapter knows no storage backends, so every such event is skipped. Array
+// encodings predate the field and are never owned.
+func ownedByOtherBackend(rawEventBytes []byte, eventName string) (bool, error) {
+	var owner sglangEventOwnership
+	if err := msgpack.Unmarshal(rawEventBytes, &owner); err != nil {
+		return false, fmt.Errorf("failed to decode %s ownership: %w", eventName, err)
+	}
+	return owner.Ownership != nil, nil
+}
+
 // padFields pads a msgpack array to the expected field count with nil values.
 // Returns the original bytes if already at the expected length, avoiding unnecessary re-marshal overhead.
 func padFields(rawEventBytes []byte, fields []any, expectedCount int) ([]byte, error) {
@@ -165,12 +193,20 @@ func prepareArrayEvent(rawEventBytes []byte, eventName string, minFields, fieldC
 
 // convertBlockStoredEvent decodes and converts a BlockStored event to a generic event.
 // Handles SGLang's shorter arrays by padding missing trailing optional fields with nil,
-// and map-encoded events by decoding fields by name.
+// and map-encoded events by decoding fields by name. It returns errOwnedByOtherBackend
+// for a map-encoded event owned by a storage backend, which ParseMessage drops.
 func (s *SGLangAdapter) convertBlockStoredEvent(rawEventBytes []byte) (kvevents.GenericEvent, error) {
 	eventBytes := rawEventBytes
 	if isMsgpackMap(rawEventBytes) {
 		if err := checkRequiredMapKeys(rawEventBytes, eventTagBlockStored, sglangBlockStoredRequiredKeys); err != nil {
 			return nil, err
+		}
+		owned, err := ownedByOtherBackend(rawEventBytes, eventTagBlockStored)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return nil, errOwnedByOtherBackend
 		}
 	} else {
 		var err error
@@ -224,12 +260,20 @@ func (s *SGLangAdapter) convertBlockStoredEvent(rawEventBytes []byte) (kvevents.
 
 // convertBlockRemovedEvent decodes and converts a BlockRemoved event to a generic event.
 // Handles SGLang's shorter arrays by padding missing trailing optional fields with nil,
-// and map-encoded events by decoding fields by name.
+// and map-encoded events by decoding fields by name. It returns errOwnedByOtherBackend
+// for a map-encoded event owned by a storage backend, which ParseMessage drops.
 func (s *SGLangAdapter) convertBlockRemovedEvent(rawEventBytes []byte) (kvevents.GenericEvent, error) {
 	eventBytes := rawEventBytes
 	if isMsgpackMap(rawEventBytes) {
 		if err := checkRequiredMapKeys(rawEventBytes, eventTagBlockRemoved, sglangBlockRemovedRequiredKeys); err != nil {
 			return nil, err
+		}
+		owned, err := ownedByOtherBackend(rawEventBytes, eventTagBlockRemoved)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return nil, errOwnedByOtherBackend
 		}
 	} else {
 		var err error
