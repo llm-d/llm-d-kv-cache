@@ -24,9 +24,9 @@ what:
   client evicts them before this client loads them; ``release_hits`` releases
   the committed keys that were not loaded, and ``complete_load`` releases a
   loaded one. The commit takes vLLM's ``prepare_load`` pin without recording the
-  access, so the chunk ids the request loads are resolved once, there, and kept
-  until it loads them. The load records the access and the demand, so only a
-  commit the request loads is a use of the keys.
+  access, and returns the chunk ids the request will load, which the pin keeps.
+  The load records the access and the demand, so only a commit the request loads
+  is a use of the keys.
 - A write is a key with ``ref_cnt`` -1 that one client fills, from
   ``prepare_store`` until ``complete_store``.
 
@@ -84,24 +84,25 @@ class Pool:
         """vLLM's lookup. It pins nothing."""
         return self.manager.lookup(key, self._req_context(client, req_id))
 
-    def commit_hits(self, client: ClientContext, req_id: str, keys: Sequence[OffloadKey]) -> bool:
-        """Pin every key for the client if every one is readable, and return
-        whether they were pinned. Nothing is pinned otherwise: a key was evicted,
-        or is being written again, since the request looked it up."""
+    def commit_hits(self, client: ClientContext, req_id: str, keys: Sequence[OffloadKey]) -> list[int] | None:
+        """Pin every key for the client if every one is readable, and return their
+        chunk ids, one per key in the order of ``keys``. Nothing is pinned, and the
+        result is None, when ``keys`` is empty or a key was evicted or is being
+        written again since the request looked it up.
+
+        A pinned chunk keeps its chunk id until the pin is released, so the client
+        can read the chunks at these ids until then."""
         context = self._req_context(client, req_id)
-        # The ids of an earlier commit of this request are stale.
-        client.load_chunk_ids.pop(req_id, None)
         if not keys or any(self.manager.lookup(key, context) is not LookupResult.HIT for key in keys):
-            return False
+            return None
         # The pin only: the commit is not the request's access. The load is, and
         # its ``prepare_load`` records it, so a commit the request never loads
         # does not raise the keys' recency.
         spec = self.manager._prepare_load(keys, context, record_access=False)
         assert isinstance(spec, CPULoadStoreSpec)
-        client.load_chunk_ids[req_id] = spec.chunk_ids.tolist()
         for key in keys:
             client.pins[key] = client.pins.get(key, 0) + 1
-        return True
+        return spec.chunk_ids.tolist()
 
     def prepare_load(
         self,
@@ -109,25 +110,26 @@ class Pool:
         req_id: str,
         keys: Sequence[OffloadKey],
         positions: Sequence[int | None],
-    ) -> list[int] | None:
-        """The chunk ids the request's commit pinned, in the same order; None when
-        the client holds no pin for one of the times a key is named.
+    ) -> bool:
+        """Record that the request loads ``keys``, which it committed, as a use of
+        them: the cache policy's access and the peers' demand. Return whether it
+        was recorded. It is not when the client holds fewer pins on a key than
+        ``keys`` names it, so a load of keys the client did not commit changes
+        nothing.
 
-        The commit pinned every chunk, and a pinned chunk keeps its chunk id
-        until it is evicted, so the ids it resolved still name these keys. The
-        request's access and the demand are recorded here, when it loads them, and
-        not at its commit: a commit whose keys the request never loads is not a use."""
+        The load changes no pins, since the commit's pins carry it, and returns no
+        chunk ids, since ``commit_hits`` returned them. The use is recorded here and
+        not at the commit, because a commit whose keys the request never loads is
+        not a use."""
         if any(client.pins.get(key, 0) < count for key, count in Counter(keys).items()):
-            return None
+            return False
         context = self._req_context(client, req_id, keys, positions)
-        chunk_ids = client.load_chunk_ids.pop(req_id, None)
-        if chunk_ids is not None:
-            # As vLLM's prepare_load records it for a load.
-            self.manager._record_request_cache_access(keys, context, reused_keys=keys)
-            # One engine's load is a peer demand on the chunk another engine
-            # stored, which is what ``on_demand`` records.
-            self.manager.on_demand(keys, monotonic())
-        return chunk_ids
+        # As vLLM's prepare_load records it for a load.
+        self.manager._record_request_cache_access(keys, context, reused_keys=keys)
+        # One engine's load is a peer demand on the chunk another engine
+        # stored, which is what ``on_demand`` records.
+        self.manager.on_demand(keys, monotonic())
+        return True
 
     def complete_load(self, client: ClientContext, keys: Iterable[OffloadKey]) -> None:
         """vLLM's complete_load: each key's pin is released."""
@@ -169,7 +171,6 @@ class Pool:
             self.manager.complete_store(written, _NO_REQUEST, trigger=_TRIGGER, success=success)
 
     def request_finished(self, client: ClientContext, req_id: str) -> None:
-        client.load_chunk_ids.pop(req_id, None)
         context = client.requests.pop(req_id, None)
         if context is not None:
             self.manager.on_request_finished(context)

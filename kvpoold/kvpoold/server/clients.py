@@ -33,6 +33,3 @@ class ClientContext:
     requests: dict[str, ReqContext] = field(default_factory=dict)
     """Request id to what the engine's manager and cache policy keep for the request,
     and the positions of its keys."""
-    load_chunk_ids: dict[str, list[int]] = field(default_factory=dict)
-    """Request id to the chunk ids its commit pinned, until the request loads them.
-    A pinned chunk keeps its chunk id, so these are the ids to hand back."""

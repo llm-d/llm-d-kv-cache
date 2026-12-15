@@ -19,7 +19,6 @@ from kvpoold.api.v1 import (
     CompletedTransfer,
     CompleteTransfers,
     Leave,
-    LoadSpec,
     Lookup,
     LookupOk,
     NotCommitted,
@@ -53,10 +52,10 @@ def test_a_stored_key_is_a_hit_that_loads_from_its_chunk(tier, engine):
 
     assert [lookup(scheduler, "r2", i) for i in (0, 1)] == ["hit", "hit"]
     assert read_stats(tier, scheduler)["client_pins"] == 0  # a lookup pins nothing
-    assert commit(scheduler, "r2", [0, 1])
-    loaded = scheduler.call(PrepareLoad, req_id="r2", keys=[key(0), key(1)], positions=[None, None])
-    assert isinstance(loaded, LoadSpec)
-    assert loaded.chunk_ids == stored.chunk_ids
+    committed = commit(scheduler, "r2", [0, 1])
+    assert committed is not None
+    assert committed.chunk_ids == stored.chunk_ids
+    scheduler.send(PrepareLoad(req_id="r2", keys=[key(0), key(1)], positions=[None, None]))
     assert read_stats(tier, scheduler)["client_pins"] == 2
 
     scheduler.send(CompleteTransfers(transfers=[CompletedTransfer(keys=[key(0), key(1)], store=False, success=True)]))
@@ -111,7 +110,7 @@ def test_one_notice_completes_loads_and_stores_in_order(tier, engine):
     scheduler = engine()
     store(scheduler, "r1", [0])
     assert commit(scheduler, "r2", [0])
-    assert isinstance(scheduler.call(PrepareLoad, req_id="r2", keys=[key(0)], positions=[None]), LoadSpec)
+    scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None]))
     scheduler.call(PrepareStore, req_id="r3", keys=[key(1), key(2)], positions=[None, None])
     assert read_stats(tier, scheduler)["client_writes"] == 2
 
@@ -131,11 +130,26 @@ def test_one_notice_completes_loads_and_stores_in_order(tier, engine):
     assert [lookup(scheduler, "r4", i) for i in (1, 2)] == ["hit", "miss"]
 
 
-def test_a_load_of_a_key_that_is_not_committed_is_refused(engine):
+def test_a_load_of_a_key_that_is_not_committed_is_not_recorded(tier, engine):
     scheduler = engine()
     store(scheduler, "r1", [0])
     lookup(scheduler, "r2", 0)  # a lookup is not a commit
-    assert isinstance(scheduler.call(PrepareLoad, req_id="r2", keys=[key(0)], positions=[None]), Refused)
+    scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None]))
+    barrier(scheduler)
+    chunk = tier.server.pool.manager._policy.get(key(0))
+    assert chunk is not None and not chunk.ever_used
+
+
+def test_a_load_is_recorded_as_a_use_of_its_keys(tier, engine):
+    scheduler = engine()
+    store(scheduler, "r1", [0])
+    assert commit(scheduler, "r2", [0])
+    barrier(scheduler)
+    chunk = tier.server.pool.manager._policy.get(key(0))
+    assert chunk is not None and not chunk.ever_used  # the commit is not a use
+    scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None]))
+    barrier(scheduler)
+    assert chunk.ever_used
 
 
 def test_an_engine_that_leaves_releases_its_pins_and_writes(tier, engine):

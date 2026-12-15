@@ -82,8 +82,8 @@ class KVPooldOffloadingManager(OffloadingManager):
         return dict.fromkeys(keys, CacheHitSource.HOST)
 
     def prepare_load(self, keys: Collection[OffloadKey], req_context: ReqContext) -> LoadStoreSpec:
-        # vLLM cannot fail a load here, so the client raises when the server does
-        # not prepare it.
+        # vLLM cannot fail a load here, so the client raises when it is detached
+        # from the server.
         keys = list(keys)
         return CPULoadStoreSpec(self.client.prepare_load(req_context.req_id, keys, _positions(keys, req_context)))
 

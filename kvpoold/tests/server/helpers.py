@@ -75,6 +75,8 @@ def lookup(process: FakeEngineProcess, req_id: str, i: int) -> str:
     return process.call(Lookup, req_id=req_id, key=key(i)).result
 
 
-def commit(process: FakeEngineProcess, req_id: str, ids: list[int]) -> bool:
-    """Commit the request to loading the keys; whether the server pinned them."""
-    return isinstance(process.call(CommitHits, req_id=req_id, keys=[key(i) for i in ids]), Committed)
+def commit(process: FakeEngineProcess, req_id: str, ids: list[int]) -> Committed | None:
+    """Commit the request to loading the keys; the server's reply when it pinned
+    them, None when it did not."""
+    reply = process.call(CommitHits, req_id=req_id, keys=[key(i) for i in ids])
+    return reply if isinstance(reply, Committed) else None
