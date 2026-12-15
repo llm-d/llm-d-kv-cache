@@ -19,26 +19,28 @@ translates its engine's calls into them. Every engine process makes a client:
 
 - A GPU worker calls ``attach`` with its rank to learn where the region is, and
   closes the client. It needs no connection after that.
-- The scheduler attaches with no rank and keeps the client for the engine's
-  lifetime. Each call that reads or changes the pool's records goes to the
-  server: ``commit_hits``, ``prepare_load`` and ``prepare_store`` wait for a
-  reply, ``lookup`` answers "retry" until its reply arrives, and the other calls
-  are notices.
+- The engine's request connection attaches with no rank and keeps the client
+  for the engine's lifetime. Each call that reads or changes the pool's records
+  goes to the server: ``commit_hits`` and ``prepare_store`` wait for a reply,
+  ``lookup`` answers "retry" until its reply arrives, ``prepare_load`` answers
+  from its request's commit, and the other calls are notices.
 
 Pins: a lookup pins nothing. ``commit_hits`` pins every key a request will load,
-or none, so no other engine evicts them before this engine loads them.
-``prepare_load`` keeps the pin for the copy, and the load's entry in
-``complete_transfers`` releases it. The client counts each request's committed
-keys, takes off the keys it loads, and releases the rest at ``end_step``, or at
-once when the request commits again.
+or none, so no other engine evicts them before this engine loads them, and
+returns each key's chunk id, which the pin holds. ``prepare_load`` keeps the pin
+for the copy, and the load's entry in ``complete_transfers`` releases it. The
+client counts each request's committed keys, takes off the keys it loads, and
+releases the rest at ``end_step``, or at once when the request commits again.
 
-When the server does not answer or has forgotten this engine, the scheduler's
-client is detached for good: every lookup misses and every store is skipped.
+When the server does not answer or has forgotten this engine, the engine's
+request connection is detached for good: every lookup misses and every store is
+skipped.
 """
 
 import logging
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 
 from kvpoold.api.v1 import (
     PROTOCOL_VERSION,
@@ -50,7 +52,6 @@ from kvpoold.api.v1 import (
     CompleteTransfers,
     FromServer,
     Leave,
-    LoadSpec,
     Lookup,
     LookupOk,
     LookupResult,
@@ -74,15 +75,26 @@ DEFAULT_ATTACH_TIMEOUT_MS = 300_000
 whole pool, since the server binds its socket only after that."""
 
 DEFAULT_CALL_TIMEOUT_MS = 1000
-"""How long the scheduler waits for one reply. The server answers in well under a
-millisecond; a reply this late means the server is gone, and the step goes on
-without the pool."""
+"""How long the engine's request connection waits for one reply. The server
+answers in well under a millisecond; a reply this late means the server is gone,
+and the step goes on without the pool."""
 
 DEFAULT_SUBMIT_TIMEOUT_MS = 60_000
 """How long a submitted request may stay unanswered. A submit spans the model work
 between the step that sends it and the step that reads its reply, so this bounds a
 reply's life rather than detecting a dead server: a late reply is dropped, and a
 request the server never answered costs the client nothing past this."""
+
+
+@dataclass
+class _Commit:
+    """One request's commit in this step."""
+
+    chunk_ids: dict[OffloadKey, int]
+    """Each committed key's chunk id, from the server's reply."""
+    unloaded: Counter[OffloadKey]
+    """The committed keys the request has not loaded yet, once per commit: the
+    pins to release at the step's end."""
 
 
 class KVPooldClient:
@@ -105,13 +117,13 @@ class KVPooldClient:
         self._submit_timeout_ms = submit_timeout_ms
         self._session = Session(address)
         self._attached = False
-        """Whether this is a scheduler's client, attached to the server now."""
+        """Whether this is the engine's request connection, attached to the server
+        now."""
         self._must_leave = False
-        """Whether this is a scheduler's client whose attach was accepted, so it
-        sends ``Leave`` on close even after it detached."""
-        self._commits: dict[str, Counter[OffloadKey]] = {}
-        """Each request's committed keys this step that are not loaded yet: the
-        pins to release at the step's end."""
+        """Whether this is the engine's request connection and its attach was
+        accepted, so it sends ``Leave`` on close even after it detached."""
+        self._commits: dict[str, _Commit] = {}
+        """Each request's commit in this step."""
         self._answers: dict[str, dict[OffloadKey, LookupResult]] = {}
         """Each request's looked-up keys: "retry" while the lookup is outstanding,
         then the server's answer, until the request finishes."""
@@ -123,9 +135,10 @@ class KVPooldClient:
         return self._attached
 
     def attach(self, rank: int | None) -> ShmFileRegion | None:
-        """Attach this process: a GPU worker by its rank, the scheduler with no
-        rank. Return the pool's region, or None when the server refuses or does
-        not answer. A scheduler's client is attached from then on."""
+        """Attach this process: a GPU worker by its rank, the engine's request
+        connection with no rank. Return the pool's region, or None when the server
+        refuses or does not answer. The engine's request connection is attached
+        from then on."""
         reply = self._session.call(
             Attach,
             timeout_ms=self._attach_timeout_ms,
@@ -151,8 +164,8 @@ class KVPooldClient:
         """One key of one request. It pins nothing, and never waits on the server.
 
         A key the request has not looked up is asked about, and answers "retry"
-        until its reply arrives. "retry" is the engine's "ask again next step", so the
-        scheduler comes back for it. The answer is kept until the request
+        until its reply arrives. "retry" is the engine's "ask again next step", so
+        the engine comes back for it. The answer is kept until the request
         finishes, so looking the key up again sends nothing, except for
         "hit_pending": the key is asked about again, until it is readable.
         A stale "hit" is safe, as ``commit_hits`` checks every key again.
@@ -220,34 +233,35 @@ class KVPooldClient:
         if keys and self._attached:
             reply = self._call(CommitHits, req_id=req_id, keys=keys)
             if isinstance(reply, Committed):
-                self._commits[req_id] = Counter(keys)
+                self._commits[req_id] = _Commit(dict(zip(keys, reply.chunk_ids, strict=True)), Counter(keys))
                 committed = True
         if replaced is not None:
-            self._release([replaced])
+            self._release([replaced.unloaded])
         return committed
 
     def prepare_load(self, req_id: str, keys: Sequence[OffloadKey], positions: Sequence[int | None]) -> list[int]:
-        """The chunk ids of keys the request committed to this step, in the same order.
+        """The chunk ids of keys the request committed to this step, in the same
+        order, from the commit's reply. The server is told in a notice, which it
+        answers with nothing.
 
-        Raises ``RuntimeError`` when the server does not prepare the load. The
-        commit's pins hold the chunks, so the chunk ids cannot have changed, but
-        the client keeps no copy of them, and an engine that cannot fail a load
-        cannot go on correctly: it would compute on KV that was never loaded.
+        Raises ``RuntimeError`` when the client is detached: the server may no
+        longer hold the commit's pins, and an engine that cannot fail a load cannot
+        go on correctly, since it would compute on KV that was never loaded.
         """
         keys = list(keys)
-        committed = self._commits.get(req_id, Counter())
+        commit = self._commits.get(req_id, _Commit({}, Counter()))
         for key in keys:
-            assert committed[key] > 0, f"{key!r} was not committed by {req_id} this step"
-            committed[key] -= 1
-        reply = self._call(PrepareLoad, req_id=req_id, keys=keys, positions=list(positions))
-        if not isinstance(reply, LoadSpec):
-            raise RuntimeError(f"the pool server did not prepare the load: {reply!r}")
-        return reply.chunk_ids
+            assert commit.unloaded[key] > 0, f"{key!r} was not committed by {req_id} this step"
+            commit.unloaded[key] -= 1
+        if not self._attached:
+            raise RuntimeError("the pool server is gone, so the commit's pins may be too, and the load cannot go on")
+        self._session.notify(PrepareLoad(req_id=req_id, keys=keys, positions=list(positions)))
+        return [commit.chunk_ids[key] for key in keys]
 
     def end_step(self) -> None:
         """Release the step's committed keys that were not loaded. The step's last call."""
         commits, self._commits = list(self._commits.values()), {}
-        self._release(commits)
+        self._release(commit.unloaded for commit in commits)
 
     def _release(self, commits: Iterable[Counter[OffloadKey]]) -> None:
         """Release the pins the commits still hold, in one notice."""
@@ -290,9 +304,10 @@ class KVPooldClient:
         self._session.notify(RequestFinished(req_id=req_id))
 
     def close(self) -> None:
-        """Close the connection. A scheduler's client whose attach was accepted
-        first sends ``Leave``, which releases the engine's pins and fails its
-        in-flight stores, so it must be closed only once no copy is running.
+        """Close the connection. The engine's request connection first sends
+        ``Leave`` when its attach was accepted, which releases the engine's pins
+        and fails its in-flight stores, so it must be closed only once no copy is
+        running.
 
         It sends ``Leave`` even after it detached: a request that timed out may
         still have been served, leaving a pin or a write the client never

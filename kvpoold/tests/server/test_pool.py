@@ -54,7 +54,7 @@ def lookup(pool: Pool, client: ClientContext, req_id: str, i: int) -> LookupResu
     return pool.lookup(client, req_id, key(i))
 
 
-def commit(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> bool:
+def commit(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> list[int] | None:
     return pool.commit_hits(client, req_id, [key(i) for i in ids])
 
 
@@ -113,8 +113,8 @@ def test_an_empty_commit_pins_nothing(pool, a):
 
 def test_the_commit_pin_carries_the_load_until_complete_load(pool, a):
     _, chunk_ids, _ = store(pool, a, "r1", [0, 1])
-    assert commit(pool, a, "r2", 0, 1)
-    assert pool.prepare_load(a, "r2", [key(0), key(1)], [position(0), position(1)]) == chunk_ids
+    assert commit(pool, a, "r2", 0, 1) == chunk_ids
+    assert pool.prepare_load(a, "r2", [key(0), key(1)], [position(0), position(1)])
     assert a.pins == {key(0): 1, key(1): 1}
     assert stats(pool, a)["num_pinned_chunks"] == 2
     check(pool)
@@ -141,7 +141,7 @@ def test_a_load_keeps_another_clients_pin(pool, a, b):
 def test_a_load_needs_a_commit_pin_for_each_time_it_names_a_key(pool, a):
     store(pool, a, "r1", [0])
     commit(pool, a, "r2", 0)
-    assert pool.prepare_load(a, "r2", [key(0), key(0)], [position(0), position(0)]) is None
+    assert not pool.prepare_load(a, "r2", [key(0), key(0)], [position(0), position(0)])
     assert a.pins == {key(0): 1}
     check(pool)
 
@@ -149,10 +149,10 @@ def test_a_load_needs_a_commit_pin_for_each_time_it_names_a_key(pool, a):
 def test_a_load_of_a_key_the_client_has_not_pinned_is_refused(pool, a, b):
     store(pool, a, "r1", [0])
     lookup(pool, a, "r2", 0)  # a lookup is not a commit
-    assert pool.prepare_load(a, "r2", [key(0)], [position(0)]) is None
+    assert not pool.prepare_load(a, "r2", [key(0)], [position(0)])
     # Another client's pin on the key is not this client's.
     commit(pool, b, "r3", 0)
-    assert pool.prepare_load(a, "r2", [key(0)], [position(0)]) is None
+    assert not pool.prepare_load(a, "r2", [key(0)], [position(0)])
     check(pool)
 
 
@@ -298,7 +298,7 @@ def test_a_commit_records_no_demand(pool, a):
 def test_a_load_records_the_demand(pool, a):
     store(pool, a, "r1", [0])
     assert commit(pool, a, "r2", 0)
-    assert pool.prepare_load(a, "r2", [key(0)], [position(0)]) is not None
+    assert pool.prepare_load(a, "r2", [key(0)], [position(0)])
     chunk = pool.manager._policy.get(key(0))
     assert chunk is not None and chunk.ever_used
 
@@ -429,20 +429,25 @@ class _Shared:
         self.pool = make_pool(num_chunks, cache_policy)
         self.client = add_client(self.pool, "engine-a")
         self.step_commits: Counter[bytes] = Counter()
+        self.chunk_ids: dict[int, int] = {}
         self.last_stored: list[bytes] = []
 
     def lookup(self, req_id, i):
         return self.pool.lookup(self.client, req_id, key(i))
 
     def commit(self, req_id, ids):
-        committed = self.pool.commit_hits(self.client, req_id, [key(i) for i in ids])
-        if committed:
-            self.step_commits.update(key(i) for i in ids)
-        return committed
+        chunk_ids = self.pool.commit_hits(self.client, req_id, [key(i) for i in ids])
+        if chunk_ids is None:
+            return False
+        self.chunk_ids.update(zip(ids, chunk_ids, strict=True))
+        self.step_commits.update(key(i) for i in ids)
+        return True
 
     def load(self, req_id, ids):
+        """The chunk ids the commit returned, as the client hands them to the engine."""
         self.step_commits.subtract(key(i) for i in ids)
-        return self.pool.prepare_load(self.client, req_id, [key(i) for i in ids], [position(i) for i in ids])
+        assert self.pool.prepare_load(self.client, req_id, [key(i) for i in ids], [position(i) for i in ids])
+        return [self.chunk_ids[i] for i in ids]
 
     def complete_load(self, req_id, ids):
         self.pool.complete_load(self.client, [key(i) for i in ids])

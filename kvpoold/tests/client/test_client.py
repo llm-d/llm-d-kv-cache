@@ -33,7 +33,6 @@ from kvpoold.api.v1 import (
     CompleteTransfers,
     FromServer,
     Leave,
-    LoadSpec,
     Lookup,
     LookupOk,
     LookupResult,
@@ -70,9 +69,7 @@ def serve_everything(message: Request) -> FromServer:
         case Lookup():
             return LookupOk(call_id=message.call_id, result="hit")
         case CommitHits():
-            return Committed(call_id=message.call_id)
-        case PrepareLoad():
-            return LoadSpec(call_id=message.call_id, chunk_ids=list(range(len(message.keys))))
+            return Committed(call_id=message.call_id, chunk_ids=list(range(len(message.keys))))
         case PrepareStore():
             return StoreSpec(
                 call_id=message.call_id,
@@ -303,7 +300,7 @@ def test_lookups_release_nothing_at_the_end_of_the_step(server, scheduler):
 def test_committed_keys_not_loaded_are_released_at_the_end_of_the_step(server, scheduler):
     assert scheduler.commit_hits("req-1", [KEY_A, KEY_B])
     assert scheduler.commit_hits("req-2", [KEY_A])
-    assert scheduler.prepare_load("req-1", [KEY_B], [16]) == [0]
+    assert scheduler.prepare_load("req-1", [KEY_B], [16]) == [1]
     scheduler.end_step()
     [release] = server.of_type(ReleaseHits)
     assert release.hits == [(KEY_A, 2)]
@@ -369,10 +366,29 @@ def test_a_load_of_a_key_the_request_did_not_commit_is_a_bug(scheduler):
         scheduler.prepare_load("req-1", [KEY_A], [None])
 
 
-def test_a_load_the_server_does_not_prepare_raises(server, scheduler):
+def test_a_load_returns_the_chunk_ids_of_its_commit_without_waiting_for_the_server(server, scheduler):
+    server.handler = lambda m: Committed(call_id=m.call_id, chunk_ids=[7, 3])
+    scheduler.commit_hits("req-1", [KEY_A, KEY_B])
+    server.handler = lambda m: None  # the server answers nothing from now on
+    assert scheduler.prepare_load("req-1", [KEY_B, KEY_A], [None, None]) == [3, 7]
+    assert server.of_type(PrepareLoad)
+    assert scheduler.attached
+
+
+def test_a_new_commit_replaces_the_chunk_ids_of_the_earlier_one(server, scheduler):
+    server.handler = lambda m: Committed(call_id=m.call_id, chunk_ids=[7])
     scheduler.commit_hits("req-1", [KEY_A])
-    server.handler = lambda m: Refused(call_id=m.call_id, reason="not pinned")
-    with pytest.raises(RuntimeError, match="did not prepare the load"):
+    server.handler = lambda m: Committed(call_id=m.call_id, chunk_ids=[2])
+    scheduler.commit_hits("req-1", [KEY_A])
+    assert scheduler.prepare_load("req-1", [KEY_A], [None]) == [2]
+
+
+def test_a_load_raises_when_the_client_has_detached(server, scheduler):
+    scheduler.commit_hits("req-1", [KEY_A])
+    server.handler = lambda m: UnknownClient(call_id=m.call_id)
+    assert scheduler.prepare_store("req-1", [KEY_B], [None]) is None  # the server lost the engine
+    assert not scheduler.attached
+    with pytest.raises(RuntimeError, match="the load cannot go on"):
         scheduler.prepare_load("req-1", [KEY_A], [None])
 
 

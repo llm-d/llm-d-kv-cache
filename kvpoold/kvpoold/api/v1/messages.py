@@ -56,13 +56,13 @@ class _Call(_Message):
 
 class Attach(_Call):
     """From every engine process: each GPU worker before it maps the region, and
-    the scheduler after its workers have attached."""
+    the engine's request connection after its workers have attached."""
 
     version: int
     client_id: str
     """Engine id."""
     rank: int | None
-    """The GPU worker's rank; None for the scheduler."""
+    """The GPU worker's rank; None on the engine's request connection."""
     kv_bytes_per_chunk: int
     """The bytes of one chunk across every rank of the engine. It must be the
     region's chunk size, the server's ``--kv-bytes-per-chunk``."""
@@ -85,17 +85,6 @@ class CommitHits(_Call):
     keys: list[OffloadKey]
 
 
-class PrepareLoad(_Call):
-    """Keys the request committed to this step and now loads. Each one's pin from
-    its commit carries the load."""
-
-    req_id: str
-    keys: list[OffloadKey]
-    positions: list[int | None]
-    """Each key's end-token position, from the request's context in the engine; None
-    when it has none. The engine's cache policies order a request's keys by it."""
-
-
 class PrepareStore(_Call):
     req_id: str
     keys: list[OffloadKey]
@@ -104,6 +93,19 @@ class PrepareStore(_Call):
 
 
 # --- Notices, from engine processes ----------------------------------------
+
+
+class PrepareLoad(_Message):
+    """Engine's ``prepare_load``: the keys the request loads now, which it committed
+    in this step. The load reads the chunk ids that ``Committed`` returned, so the
+    server sends nothing back; it records the load as a use of the keys. Each
+    key's pin from its commit carries the load."""
+
+    req_id: str
+    keys: list[OffloadKey]
+    positions: list[int | None]
+    """Each key's end-token position, from the request's context in the engine; None
+    when it has none. The engine's cache policies order a request's keys by it."""
 
 
 class CompletedTransfer(msgspec.Struct, kw_only=True, frozen=True, array_like=True):
@@ -149,16 +151,16 @@ class Leave(_Message):
 
 
 class AttachOk(_Call):
-    """The region, for every process. The scheduler maps nothing; it reads
-    ``region.num_chunks``."""
+    """The region, for every process. The engine's request connection maps nothing;
+    it reads ``region.num_chunks``."""
 
     region: ShmFileRegion
 
 
 class Refused(_Call):
     """A request that is not served: an attach of another protocol version or
-    of another chunk size than the region's, or a PrepareLoad of a key the
-    client did not commit to."""
+    of another chunk size than the region's, or a request the server failed to
+    handle."""
 
     reason: str
 
@@ -170,16 +172,14 @@ class LookupOk(_Call):
 class Committed(_Call):
     """Every key of a CommitHits is pinned for the request."""
 
+    chunk_ids: list[int]
+    """The chunk of each key, in the order of the request's keys. The pin keeps a
+    chunk at its id until it is released, so the request's load reads these."""
+
 
 class NotCommitted(_Call):
     """A key of a CommitHits is no longer readable, so none was pinned. Engine's
     ``commit_hits`` returns None, and the engine computes the tokens instead."""
-
-
-class LoadSpec(_Call):
-    """The chunk ids for the keys of a PrepareLoad, in the same order."""
-
-    chunk_ids: list[int]
 
 
 class StoreSpec(_Call):
@@ -205,14 +205,14 @@ class UnknownClient(_Call):
 
 # --- What each side decodes -------------------------------------------------
 
-Request = Attach | Lookup | CommitHits | PrepareLoad | PrepareStore
+Request = Attach | Lookup | CommitHits | PrepareStore
 """Every message that gets a reply."""
 
-Notice = CompleteTransfers | RequestFinished | ReleaseHits | Leave
+Notice = PrepareLoad | CompleteTransfers | RequestFinished | ReleaseHits | Leave
 """Every message that gets no reply."""
 
 ToServer = Request | Notice
 """Every message the pool server receives."""
 
-FromServer = AttachOk | Refused | LookupOk | Committed | NotCommitted | LoadSpec | StoreSpec | NoSpace | UnknownClient
+FromServer = AttachOk | Refused | LookupOk | Committed | NotCommitted | StoreSpec | NoSpace | UnknownClient
 """Every message an engine process receives."""

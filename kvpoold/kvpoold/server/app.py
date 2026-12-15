@@ -45,7 +45,6 @@ from kvpoold.api.v1 import (
     CompleteTransfers,
     FromServer,
     Leave,
-    LoadSpec,
     Lookup,
     LookupOk,
     NoSpace,
@@ -184,14 +183,13 @@ class KVPooldServer:
                 result = pool.lookup(client, message.req_id, message.key)
                 return LookupOk(call_id=message.call_id, result=result.name.lower())
             case CommitHits():
-                if pool.commit_hits(client, message.req_id, message.keys):
-                    return Committed(call_id=message.call_id)
-                return NotCommitted(call_id=message.call_id)
-            case PrepareLoad():
-                chunk_ids = pool.prepare_load(client, message.req_id, message.keys, message.positions)
+                chunk_ids = pool.commit_hits(client, message.req_id, message.keys)
                 if chunk_ids is None:
-                    return Refused(call_id=message.call_id, reason="a key to load was not committed by this client")
-                return LoadSpec(call_id=message.call_id, chunk_ids=chunk_ids)
+                    return NotCommitted(call_id=message.call_id)
+                return Committed(call_id=message.call_id, chunk_ids=chunk_ids)
+            case PrepareLoad():
+                if not pool.prepare_load(client, message.req_id, message.keys, message.positions):
+                    logger.warning("%s loaded keys it did not commit; the load was not recorded", client.client_id)
             case PrepareStore():
                 stored = pool.prepare_store(client, message.req_id, message.keys, message.positions)
                 if stored is None:
