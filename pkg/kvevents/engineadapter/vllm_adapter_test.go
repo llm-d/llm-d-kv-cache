@@ -17,6 +17,7 @@ limitations under the License.
 package engineadapter //nolint:testpackage // Tests access unexported functions
 
 import (
+	"os"
 	"testing"
 
 	"github.com/llm-d/llm-d-kv-cache/pkg/kvevents"
@@ -722,4 +723,34 @@ func TestVLLMParseMessage_MapEncodedErrors(t *testing.T) {
 		})
 		require.ErrorContains(t, err, tc.wantErr, name)
 	}
+}
+
+// TestVLLMParseStorageEvents uses the payloads checked byte-for-byte by
+// test_storage_events.py against the Python StorageEventPublisher.
+func TestVLLMParseStorageEvents(t *testing.T) {
+	const testdata = "../../../kv_connectors/llmd_fs_backend/tests/cpu/testdata/"
+	adapter := NewVLLMAdapter()
+	parse := func(name string) kvevents.GenericEvent {
+		t.Helper()
+		payload, err := os.ReadFile(testdata + name)
+		require.NoError(t, err)
+		_, _, batch, err := adapter.ParseMessage(&kvevents.RawMessage{
+			Topic:   "kv@SHARED_STORAGE@test-model",
+			Payload: payload,
+		})
+		require.NoError(t, err)
+		require.Len(t, batch.Events, 1)
+		return batch.Events[0]
+	}
+
+	stored, ok := parse("storage_stored.msgpack").(*kvevents.BlockStoredEvent)
+	require.True(t, ok)
+	assert.Equal(t, []uint64{0xABCDEF0123456789, 7, 0x0102}, stored.BlockHashes)
+	assert.Equal(t, "SHARED_STORAGE", stored.DeviceTier)
+	assert.Zero(t, stored.ParentHash)
+
+	removed, ok := parse("storage_removed.msgpack").(*kvevents.BlockRemovedEvent)
+	require.True(t, ok)
+	assert.Equal(t, []uint64{0xABCDEF0123456789, 0x1234}, removed.BlockHashes)
+	assert.Equal(t, "SHARED_STORAGE", removed.DeviceTier)
 }

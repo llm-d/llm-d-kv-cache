@@ -25,6 +25,7 @@ import pytest
 pytestmark = pytest.mark.no_cuda_required
 
 CONNECTOR_ROOT = Path(__file__).resolve().parents[2]
+TESTDATA = Path(__file__).parent / "testdata"
 
 
 class PrepareStoreOutput:
@@ -219,6 +220,10 @@ class FakeFileMapper:
 
 
 def _publisher_with_fake_zmq(monkeypatch):
+    # Keep the payloads shared with the Go adapter tests deterministic.
+    monkeypatch.setattr(
+        event_publisher_module, "time", types.SimpleNamespace(time=lambda: 1234.5)
+    )
     ctx = FakeZMQContext()
     monkeypatch.setattr(event_publisher_module.zmq, "Context", lambda: ctx)
 
@@ -246,6 +251,7 @@ def test_storage_event_publisher_emits_go_compatible_three_frame_message(monkeyp
     assert len(ctx.socket_instance.sent) == 1
 
     topic, seq, payload = ctx.socket_instance.sent[0]
+    assert payload == (TESTDATA / "storage_stored.msgpack").read_bytes()
     assert topic == b"kv@SHARED_STORAGE@test-model"
     assert struct.unpack(">Q", seq)[0] == 1
 
@@ -354,6 +360,7 @@ def test_publish_blocks_removed_emits_correct_event_format(monkeypatch):
     assert len(ctx.socket_instance.sent) == 1
 
     topic, seq, payload = ctx.socket_instance.sent[0]
+    assert payload == (TESTDATA / "storage_removed.msgpack").read_bytes()
     assert topic == b"kv@SHARED_STORAGE@test-model"
     assert struct.unpack(">Q", seq)[0] == 1
 
