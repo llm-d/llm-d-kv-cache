@@ -40,6 +40,10 @@ LookupResult = Literal["miss", "hit", "hit_pending", "retry"]
 """Engine's LookupResult, by name. The server does not answer "retry": the engine's
 client does, for a key whose answer it does not have yet."""
 
+StoreTrigger = Literal["on_compute", "on_handoff"]
+"""vLLM's StoreTrigger, by name: why the engine asks to store the keys. The API
+module does not import vLLM, so the engine's adapter translates to and from it."""
+
 
 class _Message(msgspec.Struct, tag=True, kw_only=True, frozen=True, array_like=True):
     pass
@@ -92,6 +96,8 @@ class PrepareStore(_Call):
     keys: list[OffloadKey]
     positions: list[int | None]
     """As in ``PrepareLoad``."""
+    trigger: StoreTrigger
+    """Why the engine stores the keys, as the engine's manager was told."""
     drain: bool = False
     """Engine's ``drain``: the store continues a finished request's tail, so the
     pool does not evict the request's own chunks to make room for it."""

@@ -49,7 +49,8 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 
 from kvpoold.api.v1 import OffloadKey
-from kvpoold.server.clients import ClientContext
+from kvpoold.api.v1 import StoreTrigger as APIStoreTrigger
+from kvpoold.server.clients import ClientContext, Write
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import OffloadingConnectorStats
@@ -57,9 +58,11 @@ if TYPE_CHECKING:
 _NO_REQUEST = ReqContext(req_id="")
 """For the manager calls that take a request context and do not read it."""
 
-_TRIGGER = StoreTrigger.ON_COMPUTE
-"""The trigger vLLM's store calls require. The pool's manager does not read it,
-so every store passes the same one."""
+_STORE_TRIGGERS: dict[APIStoreTrigger, StoreTrigger] = {
+    "on_compute": StoreTrigger.ON_COMPUTE,
+    "on_handoff": StoreTrigger.ON_HANDOFF,
+}
+"""Each trigger the protocol names, as vLLM's manager takes it."""
 
 
 class Pool:
@@ -157,7 +160,7 @@ class Pool:
         commit = client.commits.pop(call_id, None)
         if commit is not None:
             self._release_pins(client, [(key, count) for key, count in commit.items() if count > 0])
-        self._fail_writes(client, [key for key, reserved_by in client.writes.items() if reserved_by == call_id])
+        self._fail_writes(client, [key for key, write in client.writes.items() if write.call_id == call_id])
 
     def prepare_store(
         self,
@@ -167,6 +170,7 @@ class Pool:
         positions: Sequence[int | None],
         *,
         store_call_id: int,
+        trigger: APIStoreTrigger,
         drain: bool = False,
     ) -> tuple[list[OffloadKey], list[int], list[OffloadKey]] | None:
         """vLLM's prepare_store: the keys to store, which become the client's
@@ -176,26 +180,29 @@ class Pool:
         The writes are recorded under ``store_call_id``, the ``PrepareStore``'s call
         id, which ``release`` names to free the ones ``complete_store`` did not take.
 
+        ``trigger`` is why the engine stores the keys, which the manager is told.
+
         When the offer does not fit, vLLM stores the keys that do, lowest
         positions first, and evicts every other evictable chunk to make room. The
         rest are the keys to offer again, which the engine offers in a later step."""
         context = self._req_context(client, req_id, keys, positions)
-        output = self.manager.prepare_store(keys, context, trigger=_TRIGGER, drain=drain)
+        output = self.manager.prepare_store(keys, context, trigger=_STORE_TRIGGERS[trigger], drain=drain)
         if output is None:
             return None
-        client.writes.update(dict.fromkeys(output.keys_to_store, store_call_id))
+        client.writes.update({key: Write(store_call_id, _STORE_TRIGGERS[trigger]) for key in output.keys_to_store})
         assert isinstance(output.store_spec, CPULoadStoreSpec)
         return list(output.keys_to_store), output.store_spec.chunk_ids.tolist(), list(output.keys_to_retry)
 
     def complete_store(self, client: ClientContext, keys: Sequence[OffloadKey], success: bool) -> None:
-        """vLLM's complete_store, for the keys among the client's writes."""
-        written = []
+        """vLLM's complete_store, for the keys among the client's writes. Each key's
+        store completes under the trigger it was reserved with."""
+        written: dict[StoreTrigger, list[OffloadKey]] = {}
         for key in keys:
             if key in client.writes:
-                del client.writes[key]
-                written.append(key)
-        if written:
-            self.manager.complete_store(written, _NO_REQUEST, trigger=_TRIGGER, success=success)
+                write = client.writes.pop(key)
+                written.setdefault(write.trigger, []).append(key)
+        for trigger, trigger_keys in written.items():
+            self.manager.complete_store(trigger_keys, _NO_REQUEST, trigger=trigger, success=success)
 
     def request_finished(self, client: ClientContext, req_id: str) -> None:
         positions = client.requests.pop(req_id, None)
@@ -265,8 +272,11 @@ class Pool:
             self.manager.complete_load(released, _NO_REQUEST)
 
     def _fail_writes(self, client: ClientContext, keys: list[bytes]) -> None:
-        if not keys:
-            return
+        """Drop the keys' writes, each failed store under the trigger it was
+        reserved with."""
+        failed: dict[StoreTrigger, list[OffloadKey]] = {}
         for key in keys:
-            del client.writes[key]
-        self.manager.complete_store(keys, _NO_REQUEST, trigger=_TRIGGER, success=False)
+            write = client.writes.pop(key)
+            failed.setdefault(write.trigger, []).append(key)
+        for trigger, trigger_keys in failed.items():
+            self.manager.complete_store(trigger_keys, _NO_REQUEST, trigger=trigger, success=False)

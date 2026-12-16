@@ -438,7 +438,7 @@ def test_a_load_of_a_key_the_request_did_not_commit_is_a_bug(server, scheduler):
 def test_a_load_raises_when_the_client_has_detached(server, scheduler):
     pin(scheduler, "req-1", [KEY_A])
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
-    assert scheduler.prepare_store("req-1", [KEY_B], [None], [0]) is None  # the server lost the engine
+    assert scheduler.prepare_store("req-1", [KEY_B], [None], [0], "on_compute") is None  # the server lost the engine
     assert not scheduler.attached
     with pytest.raises(RuntimeError, match="the load cannot go on"):
         scheduler.prepare_load("req-1", [KEY_A], [None])
@@ -478,20 +478,20 @@ def test_a_pinned_commit_not_loaded_yet_outlives_its_step(server, scheduler):
 
 def test_prepare_store_returns_the_keys_to_store_their_chunks_and_the_keys_to_retry(server, scheduler):
     server.handler = lambda m: StoreSpec(call_id=m.call_id, keys_to_store=[KEY_A], chunk_ids=[3], keys_to_retry=[KEY_B])
-    spec = scheduler.prepare_store("req-1", [KEY_A, KEY_B], [16, 32], [0, 0])
+    spec = scheduler.prepare_store("req-1", [KEY_A, KEY_B], [16, 32], [0, 0], "on_compute")
     assert spec is not None
     assert (spec.keys_to_store, spec.chunk_ids, spec.keys_to_retry) == ([KEY_A], [3], [KEY_B])
 
 
 def test_a_store_without_space_is_skipped(server, scheduler):
     server.handler = lambda m: NoSpace(call_id=m.call_id)
-    assert scheduler.prepare_store("req-1", [KEY_A], [16], [0]) is None
+    assert scheduler.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
     assert scheduler.attached
 
 
 def test_a_detached_client_skips_every_store(server, make_client):
     client = make_client()
-    assert client.prepare_store("req-1", [KEY_A], [16], [0]) is None
+    assert client.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
     client.attach(rank=0)  # a round trip on the same socket, after the store would have gone out
     assert server.sent(PrepareStore) == []
 
@@ -524,12 +524,12 @@ def store_spec(stored: int, retried: int = 0):
 
 def test_a_deferrable_store_is_answered_retry_and_then_from_the_reply(server, scheduler):
     keys = [chunk(1), chunk(2)]
-    first = scheduler.prepare_store("req-1", keys, [16, 32], [0] * len(keys), deferrable=True)
+    first = scheduler.prepare_store("req-1", keys, [16, 32], [0] * len(keys), "on_compute", deferrable=True)
     assert first is not None
     assert (first.keys_to_store, first.chunk_ids, first.keys_to_retry) == ([], [], keys)
     roundtrip(scheduler)
 
-    second = scheduler.prepare_store("req-1", keys, [16, 32], [0] * len(keys), deferrable=True)
+    second = scheduler.prepare_store("req-1", keys, [16, 32], [0] * len(keys), "on_compute", deferrable=True)
     assert second is not None
     assert (second.keys_to_store, second.chunk_ids, second.keys_to_retry) == (keys, [0, 1], [])
     assert len(server.sent(PrepareStore)) == 1
@@ -538,8 +538,8 @@ def test_a_deferrable_store_is_answered_retry_and_then_from_the_reply(server, sc
 def test_an_offer_before_the_reply_arrives_is_answered_retry_again_and_sends_nothing(server, scheduler):
     server.handler = lambda m: None if isinstance(m, PrepareStore) else serve_everything(m)
     keys = [chunk(1)]
-    scheduler.prepare_store("req-1", keys, [16], [0] * len(keys), deferrable=True)
-    again = scheduler.prepare_store("req-1", keys, [16], [0] * len(keys), deferrable=True)
+    scheduler.prepare_store("req-1", keys, [16], [0] * len(keys), "on_compute", deferrable=True)
+    again = scheduler.prepare_store("req-1", keys, [16], [0] * len(keys), "on_compute", deferrable=True)
     assert again is not None
     assert (again.keys_to_store, again.keys_to_retry) == ([], keys)
     roundtrip(scheduler)
@@ -549,21 +549,25 @@ def test_an_offer_before_the_reply_arrives_is_answered_retry_again_and_sends_not
 
 def test_later_chunks_of_the_offer_are_retried_after_the_replys_keys_to_retry(server, scheduler):
     server.handler = store_spec(stored=1, retried=1)
-    scheduler.prepare_store("req-1", [chunk(1), chunk(2)], [16, 32], [0, 0], deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(1), chunk(2)], [16, 32], [0, 0], "on_compute", deferrable=True)
     roundtrip(scheduler)
 
-    plan = scheduler.prepare_store("req-1", [chunk(1), chunk(2), chunk(3)], [16, 32, 48], [0, 0, 0], deferrable=True)
+    plan = scheduler.prepare_store(
+        "req-1", [chunk(1), chunk(2), chunk(3)], [16, 32, 48], [0, 0, 0], "on_compute", deferrable=True
+    )
 
     assert plan is not None
     assert (plan.keys_to_store, plan.keys_to_retry) == ([chunk(1)], [chunk(2), chunk(3)])
 
 
 def test_another_groups_chunks_extend_the_offer(server, scheduler):
-    scheduler.prepare_store("req-1", [chunk(1, group=0)], [64], [0], deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(1, group=0)], [64], [0], "on_compute", deferrable=True)
     roundtrip(scheduler)
 
     # Group 1's chunk ends before group 0's, and group 1 had no keys in the offer.
-    plan = scheduler.prepare_store("req-1", [chunk(1, group=0), chunk(2, group=1)], [64, 16], [0, 1], deferrable=True)
+    plan = scheduler.prepare_store(
+        "req-1", [chunk(1, group=0), chunk(2, group=1)], [64, 16], [0, 1], "on_compute", deferrable=True
+    )
 
     assert plan is not None
     assert (plan.keys_to_store, plan.keys_to_retry) == ([chunk(1, group=0)], [chunk(2, group=1)])
@@ -579,11 +583,11 @@ def test_another_groups_chunks_extend_the_offer(server, scheduler):
     ids=["dropped", "before", "no-position"],
 )
 def test_another_offer_gives_the_reservation_back_and_is_sent_again(server, scheduler, keys, positions):
-    scheduler.prepare_store("req-1", [chunk(1), chunk(2)], [16, 32], [0, 0], deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(1), chunk(2)], [16, 32], [0, 0], "on_compute", deferrable=True)
     roundtrip(scheduler)
     [first] = server.sent(PrepareStore)
 
-    plan = scheduler.prepare_store("req-1", keys, positions, [0] * len(keys), deferrable=True)
+    plan = scheduler.prepare_store("req-1", keys, positions, [0] * len(keys), "on_compute", deferrable=True)
 
     assert plan is not None
     assert (plan.keys_to_store, plan.keys_to_retry) == ([], keys)
@@ -596,9 +600,9 @@ def test_another_offer_gives_the_reservation_back_and_is_sent_again(server, sche
 
 
 def test_the_same_keys_with_no_positions_take_the_reply(server, scheduler):
-    scheduler.prepare_store("req-1", [chunk(1)], [None], [0], deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(1)], [None], [0], "on_compute", deferrable=True)
     roundtrip(scheduler)
-    plan = scheduler.prepare_store("req-1", [chunk(1)], [None], [0], deferrable=True)
+    plan = scheduler.prepare_store("req-1", [chunk(1)], [None], [0], "on_compute", deferrable=True)
     assert plan is not None
     assert plan.keys_to_store == [chunk(1)]
     assert server.sent(Release) == []
@@ -606,17 +610,17 @@ def test_the_same_keys_with_no_positions_take_the_reply(server, scheduler):
 
 def test_a_deferrable_store_without_space_is_skipped_on_the_next_offer(server, scheduler):
     server.handler = lambda m: NoSpace(call_id=m.call_id) if isinstance(m, PrepareStore) else serve_everything(m)
-    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
     roundtrip(scheduler)
-    assert scheduler.prepare_store("req-1", [chunk(1)], [16], [0], deferrable=True) is None
+    assert scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True) is None
     # Nothing was reserved, so nothing is given back.
     roundtrip(scheduler)
     assert server.sent(Release) == []
 
 
 def test_a_finished_or_preempted_request_gives_its_reservation_back(server, scheduler):
-    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], deferrable=True)
-    scheduler.prepare_store("req-2", [chunk(2)], [16], [0], deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
+    scheduler.prepare_store("req-2", [chunk(2)], [16], [0], "on_compute", deferrable=True)
     roundtrip(scheduler)
     calls = {m.req_id: m.call_id for m in server.sent(PrepareStore)}
 
@@ -632,18 +636,18 @@ def test_a_finished_or_preempted_request_gives_its_reservation_back(server, sche
 def test_a_reply_to_a_store_given_back_is_dropped(server, scheduler):
     replies: list[Request] = []
     server.handler = lambda m: replies.append(m) if isinstance(m, PrepareStore) else serve_everything(m)
-    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
     scheduler.request_finished("req-1")
     # The reply arrives after the client gave the store back.
     server.handler = serve_everything
-    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
     roundtrip(scheduler)
-    plan = scheduler.prepare_store("req-1", [chunk(1)], [16], [0], deferrable=True)
+    plan = scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
     assert plan is not None and plan.keys_to_store == [chunk(1)]
 
 
 def test_a_deferrable_drain_is_sent_without_waiting_and_names_itself_a_drain(server, scheduler):
-    plan = scheduler.prepare_store("req-1", [chunk(1)], [16], [0], deferrable=True, drain=True)
+    plan = scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True, drain=True)
     assert plan is not None
     assert (plan.keys_to_store, plan.keys_to_retry) == ([], [chunk(1)])
     [sent] = server.of_type(PrepareStore)
@@ -651,11 +655,11 @@ def test_a_deferrable_drain_is_sent_without_waiting_and_names_itself_a_drain(ser
 
 
 def test_a_store_that_waits_keeps_the_requests_store(server, scheduler):
-    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], deferrable=True)
-    scheduler.prepare_store("req-1", [chunk(9)], [None], [0])  # a hand-off of a state block
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(9)], [None], [0], "on_compute")  # a hand-off of a state block
     roundtrip(scheduler)
     assert server.sent(Release) == []
-    plan = scheduler.prepare_store("req-1", [chunk(1)], [16], [0], deferrable=True)
+    plan = scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
     assert plan is not None and plan.keys_to_store == [chunk(1)]
 
 
@@ -707,7 +711,7 @@ def test_a_client_whose_server_is_gone_misses_and_skips_stores_without_waiting(s
     start = time.monotonic()
     assert scheduler.lookup("req-1", KEY_A) == "miss"
     assert not scheduler.attached
-    assert scheduler.prepare_store("req-1", [KEY_A], [16], [0]) is None
+    assert scheduler.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
     assert time.monotonic() - start < 0.2  # the call timeout
 
 
@@ -719,7 +723,7 @@ def test_a_detached_client_stays_detached_when_the_server_is_back(server, schedu
     server.handler = serve_everything
     assert not scheduler.attached
     assert scheduler.lookup("req-2", KEY_A) == "miss"
-    assert scheduler.prepare_store("req-2", [KEY_A], [16], [0]) is None
+    assert scheduler.prepare_store("req-2", [KEY_A], [16], [0], "on_compute") is None
     assert len(server.of_type(Attach)) == 1
 
 

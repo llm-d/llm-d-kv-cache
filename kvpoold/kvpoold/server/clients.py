@@ -17,6 +17,18 @@
 from collections import Counter
 from dataclasses import dataclass, field
 
+from vllm.v1.kv_offload.base import StoreTrigger
+
+
+@dataclass(frozen=True)
+class Write:
+    """One key the client fills: why it is stored, and which call reserved it."""
+
+    call_id: int
+    """The call id of the ``PrepareStore`` that reserved it, which ``Release`` names."""
+    trigger: StoreTrigger
+    """Why the engine stores it, which the manager is told when the store completes."""
+
 
 @dataclass
 class ClientContext:
@@ -31,9 +43,8 @@ class ClientContext:
     """Each commit's pins that no load took yet, by the call id of its
     ``CommitHits``: the pins ``Release`` releases. A load's pins are in ``pins``
     only."""
-    writes: dict[bytes, int] = field(default_factory=dict)
-    """Keys with ref_cnt -1 the client fills, to the call id of the ``PrepareStore``
-    that reserved them, which ``Release`` names."""
+    writes: dict[bytes, Write] = field(default_factory=dict)
+    """Keys with ref_cnt -1 the client fills."""
     requests: dict[str, dict[bytes, int]] = field(default_factory=dict)
     """Request id to the end-token position of each of its keys that the engine
     sent, for the cache policy's ordering. The manager keeps the rest of the
