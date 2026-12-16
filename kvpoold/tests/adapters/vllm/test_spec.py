@@ -17,8 +17,8 @@
 import os
 
 import pytest
-from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
 from kvpoold.adapters.vllm.spec import DisabledWorker, KVPooldOffloadingSpec
 

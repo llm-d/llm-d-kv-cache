@@ -94,8 +94,8 @@ class Session:
 
     def submit(self, request_type: type, timeout_ms: int, **fields: Any) -> int | None:
         """Send a request without waiting for its reply, and return its call id;
-        ``take_replies`` gives the reply. None when no server is connected, as ``call``
-        returns None at once.
+        ``take_replies`` gives the reply. None when it is not sent: no server is
+        connected, or the connection's send queue is full.
 
         ``timeout_ms`` bounds how long the reply is kept for, not whether the
         server is alive: the request is given up on, and its reply dropped, once

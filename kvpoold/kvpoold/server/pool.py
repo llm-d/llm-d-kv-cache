@@ -21,14 +21,15 @@ what:
 
 - A pin is one unit of a key's ``ref_cnt``, held by one client. ``lookup`` pins
   nothing. ``commit_hits`` pins every key a request will load, so no other
-  client evicts them before this client loads them; ``release_hits`` releases
-  the committed keys that were not loaded, and ``complete_load`` releases a
-  loaded one. The commit takes vLLM's ``prepare_load`` pin without recording the
-  access, and returns the chunk ids the request will load, which the pin keeps.
-  The load records the access and the demand, so only a commit the request loads
-  is a use of the keys.
+  client evicts them before this client loads them, and records the pins under
+  the commit's call id. ``prepare_load`` hands some of a commit's pins to a load,
+  ``complete_load`` releases a load's pins, and ``release`` releases the pins of
+  a commit that no load took. The commit takes vLLM's ``prepare_load``
+  pin without recording the access, and returns the chunk ids the request will
+  load, which the pin keeps. The load records the access and the demand, so only
+  a commit the request loads is a use of the keys.
 - A write is a key with ``ref_cnt`` -1 that one client fills, from
-  ``prepare_store`` until ``complete_store``.
+  ``prepare_store`` until ``complete_store``, or until ``release`` fails it.
 
 Pins and writes last until the client releases them or leaves; ``detach_client``
 releases a client's pins and fails its writes.
@@ -84,14 +85,18 @@ class Pool:
         """vLLM's lookup. It pins nothing."""
         return self.manager.lookup(key, self._req_context(client, req_id))
 
-    def commit_hits(self, client: ClientContext, req_id: str, keys: Sequence[OffloadKey]) -> list[int] | None:
+    def commit_hits(
+        self, client: ClientContext, req_id: str, keys: Sequence[OffloadKey], *, commit_call_id: int
+    ) -> list[int] | None:
         """Pin every key for the client if every one is readable, and return their
         chunk ids, one per key in the order of ``keys``. Nothing is pinned, and the
         result is None, when ``keys`` is empty or a key was evicted or is being
         written again since the request looked it up.
 
-        A pinned chunk keeps its chunk id until the pin is released, so the client
-        can read the chunks at these ids until then."""
+        The pins are recorded under ``commit_call_id``, the ``CommitHits``'s call
+        id, which the load and the release name. A pinned chunk keeps its chunk id
+        until the pin is released, so the client can read the chunks at these ids
+        until then."""
         context = self._req_context(client, req_id)
         if not keys or any(self.manager.lookup(key, context) is not LookupResult.HIT for key in keys):
             return None
@@ -102,6 +107,7 @@ class Pool:
         assert isinstance(spec, CPULoadStoreSpec)
         for key in keys:
             client.pins[key] = client.pins.get(key, 0) + 1
+        client.commits[commit_call_id] = Counter(keys)
         return spec.chunk_ids.tolist()
 
     def prepare_load(
@@ -110,19 +116,26 @@ class Pool:
         req_id: str,
         keys: Sequence[OffloadKey],
         positions: Sequence[int | None],
+        *,
+        commit_call_id: int,
     ) -> bool:
-        """Record that the request loads ``keys``, which it committed, as a use of
-        them: the cache policy's access and the peers' demand. Return whether it
-        was recorded. It is not when the client holds fewer pins on a key than
-        ``keys`` names it, so a load of keys the client did not commit changes
-        nothing.
+        """Hand the commit's pins on ``keys`` to the load, and record the load as a use
+        of the keys: the cache policy's access and the peers' demand.
 
-        The load changes no pins, since the commit's pins carry it, and returns no
-        chunk ids, since ``commit_hits`` returned them. The use is recorded here and
-        not at the commit, because a commit whose keys the request never loads is
-        not a use."""
-        if any(client.pins.get(key, 0) < count for key, count in Counter(keys).items()):
+        Return True once the pins are handed over.
+        Return False, changing nothing, when the commit is unknown,
+        or it pins fewer of a key than ``keys`` names it.
+
+        ``complete_load`` releases the load's pins; the rest stay with the commit
+        until ``release``. The load counts as a use, not the commit: a commit the
+        request never loads is not a use."""
+        commit = client.commits.get(commit_call_id)
+        wanted = Counter(keys)
+        if commit is None or any(commit[key] < count for key, count in wanted.items()):
             return False
+        commit.subtract(wanted)
+        if not +commit:
+            del client.commits[commit_call_id]
         context = self._req_context(client, req_id, keys, positions)
         # As vLLM's prepare_load records it for a load.
         self.manager._record_request_cache_access(keys, context, reused_keys=keys)
@@ -135,9 +148,16 @@ class Pool:
         """vLLM's complete_load: each key's pin is released."""
         self._release_pins(client, Counter(keys).items())
 
-    def release_hits(self, client: ClientContext, hits: Iterable[tuple[OffloadKey, int]]) -> None:
-        """Release committed keys that will not be loaded, ``count`` pins per key."""
-        self._release_pins(client, hits)
+    def release(self, client: ClientContext, call_id: int) -> None:
+        """Free what the client's call ``call_id`` holds: the pins of its commit that
+        no load took, or the writes of its store that are not completed, whose
+        chunks are freed. A call the server holds nothing for, or that it released
+        already, changes nothing. Pins and writes of the client's other calls are
+        kept, even on the same keys."""
+        commit = client.commits.pop(call_id, None)
+        if commit is not None:
+            self._release_pins(client, [(key, count) for key, count in commit.items() if count > 0])
+        self._fail_writes(client, [key for key, reserved_by in client.writes.items() if reserved_by == call_id])
 
     def prepare_store(
         self,
@@ -145,18 +165,25 @@ class Pool:
         req_id: str,
         keys: Sequence[OffloadKey],
         positions: Sequence[int | None],
+        *,
+        store_call_id: int,
+        drain: bool = False,
     ) -> tuple[list[OffloadKey], list[int], list[OffloadKey]] | None:
         """vLLM's prepare_store: the keys to store, which become the client's
         writes, their chunk ids, and the keys to offer again. None when the pool
         cannot evict enough.
 
+        The writes are recorded under ``store_call_id``, the ``PrepareStore``'s call
+        id, which ``release`` names to free the ones ``complete_store`` did not take.
+
         When the offer does not fit, vLLM stores the keys that do, lowest
         positions first, and evicts every other evictable chunk to make room. The
         rest are the keys to offer again, which the engine offers in a later step."""
-        output = self.manager.prepare_store(keys, self._req_context(client, req_id, keys, positions), trigger=_TRIGGER)
+        context = self._req_context(client, req_id, keys, positions)
+        output = self.manager.prepare_store(keys, context, trigger=_TRIGGER, drain=drain)
         if output is None:
             return None
-        client.writes.update(output.keys_to_store)
+        client.writes.update(dict.fromkeys(output.keys_to_store, store_call_id))
         assert isinstance(output.store_spec, CPULoadStoreSpec)
         return list(output.keys_to_store), output.store_spec.chunk_ids.tolist(), list(output.keys_to_retry)
 
@@ -165,15 +192,15 @@ class Pool:
         written = []
         for key in keys:
             if key in client.writes:
-                client.writes.remove(key)
+                del client.writes[key]
                 written.append(key)
         if written:
             self.manager.complete_store(written, _NO_REQUEST, trigger=_TRIGGER, success=success)
 
     def request_finished(self, client: ClientContext, req_id: str) -> None:
-        context = client.requests.pop(req_id, None)
-        if context is not None:
-            self.manager.on_request_finished(context)
+        positions = client.requests.pop(req_id, None)
+        if positions is not None:
+            self.manager.on_request_finished(ReqContext(req_id=req_id, _offload_key_positions=positions))
 
     def get_stats(self) -> "OffloadingConnectorStats | None":
         """vLLM's get_stats: the pool's counters since the last call. The manager
@@ -198,6 +225,7 @@ class Pool:
             return
         for req_id in list(client.requests):
             self.request_finished(client, req_id)
+        client.commits.clear()
         self._release_pins(client, list(client.pins.items()))
         self._fail_writes(client, list(client.writes))
 
@@ -210,15 +238,15 @@ class Pool:
         keys: Sequence[bytes] = (),
         positions: Sequence[int | None] = (),
     ) -> ReqContext:
-        """The client's context for the request, made on first use, with the
-        given keys' positions recorded."""
-        context = client.requests.get(req_id)
-        if context is None:
-            context = client.requests[req_id] = ReqContext(req_id=req_id)
+        """A context for one manager call about the request, with the given keys'
+        positions recorded first. vLLM's context is made per call, and the manager
+        keeps the request's state by its id, so the client keeps the request's
+        positions and every call's context carries them."""
+        known = client.requests.setdefault(req_id, {})
         for key, position in zip(keys, positions, strict=True):
             if position is not None:
-                context.set_offload_key_position(key, position)
-        return context
+                known[key] = position
+        return ReqContext(req_id=req_id, _offload_key_positions=known)
 
     def _release_pins(self, client: ClientContext, counts: Iterable[tuple[bytes, int]]) -> None:
         """Release up to ``count`` of the client's pins on each key, in one call to
@@ -239,5 +267,6 @@ class Pool:
     def _fail_writes(self, client: ClientContext, keys: list[bytes]) -> None:
         if not keys:
             return
-        client.writes.difference_update(keys)
+        for key in keys:
+            del client.writes[key]
         self.manager.complete_store(keys, _NO_REQUEST, trigger=_TRIGGER, success=False)
