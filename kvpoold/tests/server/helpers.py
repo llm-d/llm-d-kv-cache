@@ -61,9 +61,11 @@ def attach_scheduler(
     return scheduler
 
 
-def store(process: FakeEngineProcess, req_id: str, ids: list[int]) -> StoreSpec:
+def store(process: FakeEngineProcess, req_id: str, ids: list[int], trigger: str = "on_compute") -> StoreSpec:
     """Store the keys and send their completion."""
-    reply = process.call(PrepareStore, req_id=req_id, keys=[key(i) for i in ids], positions=[None] * len(ids))
+    reply = process.call(
+        PrepareStore, req_id=req_id, keys=[key(i) for i in ids], positions=[None] * len(ids), trigger=trigger
+    )
     assert isinstance(reply, StoreSpec)
     process.send(CompleteTransfers(transfers=[CompletedTransfer(keys=reply.keys_to_store, store=True, success=True)]))
     # So another engine's lookup that follows sees the chunk as stored, not pending.
@@ -75,6 +77,8 @@ def lookup(process: FakeEngineProcess, req_id: str, i: int) -> str:
     return process.call(Lookup, req_id=req_id, key=key(i)).result
 
 
-def commit(process: FakeEngineProcess, req_id: str, ids: list[int]) -> bool:
-    """Commit the request to loading the keys; whether the server pinned them."""
-    return isinstance(process.call(CommitHits, req_id=req_id, keys=[key(i) for i in ids]), Committed)
+def commit(process: FakeEngineProcess, req_id: str, ids: list[int]) -> Committed | None:
+    """Commit the request to loading the keys; the server's reply when it pinned
+    them, None when it did not."""
+    reply = process.call(CommitHits, req_id=req_id, keys=[key(i) for i in ids])
+    return reply if isinstance(reply, Committed) else None

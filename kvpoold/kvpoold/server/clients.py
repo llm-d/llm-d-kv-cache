@@ -14,9 +14,20 @@
 
 """The pool server's state for each engine attached to it."""
 
+from collections import Counter
 from dataclasses import dataclass, field
 
-from vllm.v1.kv_offload.base import ReqContext
+from vllm.v1.kv_offload.base import StoreTrigger
+
+
+@dataclass(frozen=True)
+class Write:
+    """One key the client fills: why it is stored, and which call reserved it."""
+
+    call_id: int
+    """The call id of the ``PrepareStore`` that reserved it, which ``Release`` names."""
+    trigger: StoreTrigger
+    """Why the engine stores it, which the manager is told when the store completes."""
 
 
 @dataclass
@@ -28,11 +39,13 @@ class ClientContext:
     pins: dict[bytes, int] = field(default_factory=dict)
     """Key to the number of pins on it: committed keys, and keys being loaded; the
     client's share of the key's ref_cnt."""
-    writes: set[bytes] = field(default_factory=set)
+    commits: dict[int, Counter[bytes]] = field(default_factory=dict)
+    """Each commit's pins that no load took yet, by the call id of its
+    ``CommitHits``: the pins ``Release`` releases. A load's pins are in ``pins``
+    only."""
+    writes: dict[bytes, Write] = field(default_factory=dict)
     """Keys with ref_cnt -1 the client fills."""
-    requests: dict[str, ReqContext] = field(default_factory=dict)
-    """Request id to what the engine's manager and cache policy keep for the request,
-    and the positions of its keys."""
-    load_chunk_ids: dict[str, list[int]] = field(default_factory=dict)
-    """Request id to the chunk ids its commit pinned, until the request loads them.
-    A pinned chunk keeps its chunk id, so these are the ids to hand back."""
+    requests: dict[str, dict[bytes, int]] = field(default_factory=dict)
+    """Request id to the end-token position of each of its keys that the engine
+    sent, for the cache policy's ordering. The manager keeps the rest of the
+    request's state by its id."""

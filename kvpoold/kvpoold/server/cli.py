@@ -55,7 +55,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[ServerConfig, str]:
     parser.add_argument(
         "--cache-policy-module-path",
         default=None,
-        help="Module to load --cache-policy from when it is not one of the engie's built-in policies, "
+        help="Module to load --cache-policy from when it is not one of the built-in policies "
         "e.g. my_package.my_policy.",
     )
     parser.add_argument(

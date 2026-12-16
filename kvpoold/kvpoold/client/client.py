@@ -14,31 +14,35 @@
 
 """``KVPooldClient``: one engine process's side of the protocol with the pool server.
 
-The client speaks in keys, request ids and positions; an engine adapter
-translates its engine's calls into them. Every engine process makes a client:
+A GPU worker uses the client only to attach and learn where the region is. The
+engine's request connection keeps it for the engine's lifetime, and sends it
+every call that reads or changes the pool's records.
 
-- A GPU worker calls ``attach`` with its rank to learn where the region is, and
-  closes the client. It needs no connection after that.
-- The scheduler attaches with no rank and keeps the client for the engine's
-  lifetime. Each call that reads or changes the pool's records goes to the
-  server: ``commit_hits``, ``prepare_load`` and ``prepare_store`` wait for a
-  reply, ``lookup`` answers "retry" until its reply arrives, and the other calls
-  are notices.
+Most calls are async: The client sends the request, tells the
+engine "not yet", and answers from the reply when the engine asks again in a
+later step:
 
-Pins: a lookup pins nothing. ``commit_hits`` pins every key a request will load,
-or none, so no other engine evicts them before this engine loads them.
-``prepare_load`` keeps the pin for the copy, and the load's entry in
-``complete_transfers`` releases it. The client counts each request's committed
-keys, takes off the keys it loads, and releases the rest at ``end_step``, or at
-once when the request commits again.
+- Loads: a key the server has as readable answers "hit_pending" until the
+  request's commit has pinned it. The engine commits, and waits; once the pins
+  arrive, the key answers "hit", and ``prepare_load`` returns the chunk ids the
+  commit's reply gave.
+- Stores: the first offer of keys is answered "retry every key". The next offer
+  of the same keys is answered from the async reply from the server.
+  A store the engine will not offer again waits for its reply instead.
 
-When the server does not answer or has forgotten this engine, the scheduler's
-client is detached for good: every lookup misses and every store is skipped.
+A commit holds pins on the server, and a store holds the chunks it reserved.
+When the engine drops either, the client sends ``Release`` with its call id,
+even before its reply arrives.
+
+When the server does not answer or does not know this engine, the client
+detaches for good, and the engine serves without the pool.
 """
 
 import logging
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import NamedTuple
 
 from kvpoold.api.v1 import (
     PROTOCOL_VERSION,
@@ -50,19 +54,20 @@ from kvpoold.api.v1 import (
     CompleteTransfers,
     FromServer,
     Leave,
-    LoadSpec,
     Lookup,
     LookupOk,
     LookupResult,
     NoSpace,
+    NotCommitted,
     OffloadKey,
     PrepareLoad,
     PrepareStore,
     Refused,
-    ReleaseHits,
+    Release,
     RequestFinished,
     ShmFileRegion,
     StoreSpec,
+    StoreTrigger,
     UnknownClient,
 )
 from kvpoold.client.session import Session
@@ -70,19 +75,129 @@ from kvpoold.client.session import Session
 logger = logging.getLogger(__name__)
 
 DEFAULT_ATTACH_TIMEOUT_MS = 300_000
-"""A process that starts with the server waits while the server pre-faults the
-whole pool, since the server binds its socket only after that."""
+"""Long enough for a server that is still pre-faulting the pool."""
 
-DEFAULT_CALL_TIMEOUT_MS = 1000
-"""How long the scheduler waits for one reply. The server answers in well under a
-millisecond; a reply this late means the server is gone, and the step goes on
-without the pool."""
+DEFAULT_CALL_TIMEOUT_MS = 10000
+"""How long a call waits for its reply before the client detaches."""
 
 DEFAULT_SUBMIT_TIMEOUT_MS = 60_000
-"""How long a submitted request may stay unanswered. A submit spans the model work
-between the step that sends it and the step that reads its reply, so this bounds a
-reply's life rather than detecting a dead server: a late reply is dropped, and a
-request the server never answered costs the client nothing past this."""
+"""How long a request sent without waiting may stay unanswered before the client detaches."""
+
+
+@dataclass(frozen=True)
+class StorePlan:
+    """The answer to an offer of keys to store, in the engine's terms."""
+
+    keys_to_store: list[OffloadKey]
+    """The keys to copy now, in the order of ``chunk_ids``."""
+    chunk_ids: list[int]
+    """The chunk each key to store is copied into."""
+    keys_to_retry: list[OffloadKey]
+    """The offered keys the engine offers again in a later step. In each KV cache
+    group, they are the offered keys from the first one not stored onward, by
+    position."""
+
+
+class _NotSent(Exception):
+    """A request could not be sent: no server is connected, or the connection's
+    send queue is full."""
+
+
+@dataclass
+class _Submission:
+    """A request sent without waiting for its reply. The reply is set when it arrives."""
+
+    call_id: int
+    reply: FromServer | None = None
+
+
+@dataclass
+class _Commit:
+    """A request's commit, from its ``CommitHits`` until the engine drops it."""
+
+    submission: _Submission
+    """Its ``CommitHits``."""
+    keys: list[OffloadKey]
+    """The committed keys."""
+    to_load: Counter[OffloadKey]
+    """The committed keys the request has not loaded yet."""
+    loaded: bool = False
+    """Whether the request loaded from it."""
+
+    @property
+    def pinned(self) -> bool:
+        """Whether the server pinned the keys, as the reply says."""
+        return isinstance(self.submission.reply, Committed)
+
+    def has_pinned(self, key: OffloadKey) -> bool:
+        """Whether the server pinned ``key`` for this commit, so the request can load it."""
+        return self.pinned and key in self.keys
+
+    @property
+    def refused(self) -> bool:
+        """Whether the reply arrived and pinned nothing."""
+        return self.submission.reply is not None and not self.pinned
+
+    def answers(self, keys: list[OffloadKey]) -> bool:
+        """Whether a new commit to ``keys`` can reuse this commit, instead of sending
+        another ``CommitHits``. It can when every key in ``keys`` is one of this
+        commit's keys that the request has not loaded yet, so this commit's pins
+        (or the pins its reply will bring) are enough for them."""
+        return all(self.to_load[key] >= count for key, count in Counter(keys).items())
+
+    @property
+    def chunk_ids(self) -> dict[OffloadKey, int]:
+        """Each committed key's chunk id, from the reply."""
+        assert isinstance(self.submission.reply, Committed)
+        return dict(zip(self.keys, self.submission.reply.chunk_ids, strict=True))
+
+
+class _Candidate(NamedTuple):
+    """One key the engine asked to store."""
+
+    position: int | None
+    """Its end-token position in the request, or None."""
+    group: int
+    """Its KV cache group index, as the engine gives it."""
+
+
+@dataclass
+class _Store:
+    """A request's store sent without waiting, until its reply answers an offer or
+    the engine drops it."""
+
+    submission: _Submission
+    """Its ``PrepareStore``."""
+    candidates: dict[OffloadKey, _Candidate]
+    """The keys the engine asked to store."""
+
+    def answers(self, candidates: dict[OffloadKey, _Candidate]) -> bool:
+        """Whether the reply to this store can also be used for the engine's new
+        call with ``candidates``.
+
+        It can when ``candidates`` has every one of this store's candidates, and each
+        key it adds comes after all of this store's candidates in the same KV cache group.
+        ``prepare_store`` then stores what the reply reserved, and tells the engine to
+        retry the added keys too. vLLM's connector requires that, in each group, no key
+        to store comes after a key to retry, by position. The added keys come after
+        every earlier key, so adding them to the keys to retry keeps that true."""
+        if not self.candidates.keys() <= candidates.keys():
+            return False
+        added = [candidate for key, candidate in candidates.items() if key not in self.candidates]
+        if not added:
+            return True
+        last: dict[int, int] = {}
+        for candidate in self.candidates.values():
+            if candidate.position is None:
+                return False
+            last[candidate.group] = max(last.get(candidate.group, candidate.position), candidate.position)
+        for candidate in added:
+            if candidate.position is None:
+                return False
+            group_last = last.get(candidate.group)
+            if group_last is not None and candidate.position <= group_last:
+                return False
+        return True
 
 
 class KVPooldClient:
@@ -96,7 +211,7 @@ class KVPooldClient:
         call_timeout_ms: int = DEFAULT_CALL_TIMEOUT_MS,
         submit_timeout_ms: int = DEFAULT_SUBMIT_TIMEOUT_MS,
     ) -> None:
-        """``client_id`` is the engine's id, the same in every process of the engine."""
+        """``client_id`` is the engine's id, shared by all of the engine's processes."""
         self.address = address
         self.client_id = client_id
         self.kv_bytes_per_chunk = kv_bytes_per_chunk
@@ -105,27 +220,29 @@ class KVPooldClient:
         self._submit_timeout_ms = submit_timeout_ms
         self._session = Session(address)
         self._attached = False
-        """Whether this is a scheduler's client, attached to the server now."""
+        """Whether this is the engine's request connection and is attached now."""
         self._must_leave = False
-        """Whether this is a scheduler's client whose attach was accepted, so it
-        sends ``Leave`` on close even after it detached."""
-        self._commits: dict[str, Counter[OffloadKey]] = {}
-        """Each request's committed keys this step that are not loaded yet: the
-        pins to release at the step's end."""
-        self._answers: dict[str, dict[OffloadKey, LookupResult]] = {}
-        """Each request's looked-up keys: "retry" while the lookup is outstanding,
-        then the server's answer, until the request finishes."""
-        self._outstanding: dict[int, tuple[str, OffloadKey]] = {}
-        """The call id of each outstanding lookup, to its request and key."""
+        """Whether ``close`` sends ``Leave``: the request connection's attach was
+        accepted, even if the client detached since."""
+        self._submissions: dict[int, _Submission] = {}
+        """Submissions waiting for their reply, by call id."""
+        self._lookups: dict[str, dict[OffloadKey, _Submission | LookupResult]] = {}
+        """Each request's looked-up keys, to the server's answer, or to the lookup's
+        submission while it is in flight. Kept until the request finishes."""
+        self._commits: dict[str, _Commit] = {}
+        """Each request's current commit."""
+        self._stores: dict[str, _Store] = {}
+        """Each request's store that waits for the engine's next offer."""
 
     @property
     def attached(self) -> bool:
+        """Whether this is the engine's request connection and is attached now."""
         return self._attached
 
     def attach(self, rank: int | None) -> ShmFileRegion | None:
-        """Attach this process: a GPU worker by its rank, the scheduler with no
-        rank. Return the pool's region, or None when the server refuses or does
-        not answer. A scheduler's client is attached from then on."""
+        """Attach to the server, and return the pool's region, or None if the server
+        refuses or does not answer. A GPU worker passes its rank; the engine's request
+        connection passes None, and stays attached."""
         reply = self._session.call(
             Attach,
             timeout_ms=self._attach_timeout_ms,
@@ -148,129 +265,200 @@ class KVPooldClient:
     # --- Loads ------------------------------------------------------------------
 
     def lookup(self, req_id: str, key: OffloadKey) -> LookupResult:
-        """One key of one request. It pins nothing, and never waits on the server.
+        """The answer for one of the request's keys. Never waits for the server.
 
-        A key the request has not looked up is asked about, and answers "retry"
-        until its reply arrives. "retry" is the engine's "ask again next step", so the
-        scheduler comes back for it. The answer is kept until the request
-        finishes, so looking the key up again sends nothing, except for
-        "hit_pending": the key is asked about again, until it is readable.
-        A stale "hit" is safe, as ``commit_hits`` checks every key again.
+        A key answers "retry" until the server's reply arrives. A readable key
+        answers "hit_pending" until the request's commit has pinned it, so the
+        engine commits to it and waits for the pin.
         """
-        if not self._attached:
+        if not self._ready():
             return "miss"
-        self._take_replies()
-        if not self._attached:
-            return "miss"
-        answers = self._answers.setdefault(req_id, {})
-        answer = answers.get(key)
-        if answer == "hit_pending":
-            del answers[key]
-        if answer is not None:
-            return answer
-        call_id = self._session.submit(Lookup, self._submit_timeout_ms, req_id=req_id, key=key)
-        if call_id is None:
-            # No server is connected, as a call returns None at once.
+        try:
+            result = self._lookup_result(req_id, key)
+        except _NotSent:
             self._detach()
             return "miss"
-        answers[key] = "retry"
-        self._outstanding[call_id] = (req_id, key)
-        return "retry"
+        commit = self._commits.get(req_id)
+        if result == "hit" and not (commit and commit.has_pinned(key)):
+            return "hit_pending"
+        return result
 
-    def _take_replies(self) -> None:
-        """Apply the lookup replies that have arrived, without waiting on the ones
-        that have not. A reply for a request that finished is dropped."""
-        detach = False
-        for call_id, reply in self._session.take_replies().items():
-            req_id, key = self._outstanding.pop(call_id)
-            answer: LookupResult = "miss"
-            if isinstance(reply, LookupOk):
-                answer = reply.result
-            elif reply is None or isinstance(reply, UnknownClient):
-                # None: the reply passed its deadline, so the server is gone.
-                detach = True
-            else:
-                logger.warning("The pool server answered a lookup %r; its key misses", reply)
-            answers = self._answers.get(req_id)
-            if answers is not None:
-                answers[key] = answer
-        if detach:
-            self._detach()
-
-    def _detach(self) -> None:
-        """Detach, logging it the first time. A detached client misses every
-        lookup, so the outstanding ones are dropped."""
-        self._outstanding.clear()
-        if self._attached:
-            logger.warning(
-                "Serving without the shared CPU pool: the pool server did not answer or does not know this engine"
-            )
-        self._attached = False
+    def _lookup_result(self, req_id: str, key: OffloadKey) -> LookupResult:
+        """The server's answer for the key, or "retry" while the lookup is in flight.
+        Sends the lookup if there is none yet. A "hit_pending" is not kept, so the
+        next call asks again: the chunk may be readable by then."""
+        lookups = self._lookups.setdefault(req_id, {})
+        entry = lookups.get(key)
+        if entry is None:
+            lookups[key] = self._submit(Lookup, req_id=req_id, key=key)
+            return "retry"
+        if isinstance(entry, _Submission):
+            if entry.reply is None:
+                return "retry"
+            entry = lookups[key] = entry.reply.result if isinstance(entry.reply, LookupOk) else "miss"
+        if entry == "hit_pending":
+            del lookups[key]
+        return entry
 
     def commit_hits(self, req_id: str, keys: Sequence[OffloadKey]) -> bool:
-        """Pin every key the request will load, and return whether they were
-        pinned. False when a key is no longer readable, when ``keys`` is empty,
-        or when the client is detached.
+        """Commit the request to loading ``keys``, and return whether the commit is
+        accepted: the request's current commit covers the keys, or a new one is
+        sent. The keys answer "hit_pending" until the server pins them.
 
-        The request's earlier commit in this step, if any, is released, after the
-        new one is pinned so a key in both stays pinned throughout."""
+        Return False, and the engine computes the tokens, if the server refused
+        the keys, ``keys`` is empty, or the client is detached. A commit to other
+        keys releases the request's previous commit.
+        """
+        if not self._ready():
+            return False
         keys = list(keys)
-        replaced = self._commits.pop(req_id, None)
-        committed = False
-        if keys and self._attached:
-            reply = self._call(CommitHits, req_id=req_id, keys=keys)
-            if isinstance(reply, Committed):
-                self._commits[req_id] = Counter(keys)
-                committed = True
-        if replaced is not None:
-            self._release([replaced])
-        return committed
+        if not keys:
+            self._drop_commit(req_id)
+            return False
+        commit = self._commits.get(req_id)
+        if commit is not None and commit.answers(keys):
+            if not commit.refused:
+                # Pinned, or its reply is on its way.
+                return True
+            # The server pinned none of them, so the engine computes them.
+            if not isinstance(commit.submission.reply, NotCommitted):
+                logger.warning("The pool server answered a commit %r", commit.submission.reply)
+            # Commit refused
+            del self._commits[req_id]
+            return False
+        try:
+            submission = self._submit(CommitHits, req_id=req_id, keys=keys)
+        except _NotSent:
+            self._detach()
+            return False
+        # Released only after the new commit is sent, so the server pins a key in
+        # both before it releases it.
+        self._drop_commit(req_id)
+        self._commits[req_id] = _Commit(submission=submission, keys=keys, to_load=Counter(keys))
+        return True
 
     def prepare_load(self, req_id: str, keys: Sequence[OffloadKey], positions: Sequence[int | None]) -> list[int]:
-        """The chunk ids of keys the request committed to this step, in the same order.
+        """The chunk ids of ``keys``, in the same order, from the request's commit.
+        A ``PrepareLoad`` notice tells the server, which moves the keys' pins from
+        the commit to the load.
 
-        Raises ``RuntimeError`` when the server does not prepare the load. The
-        commit's pins hold the chunks, so the chunk ids cannot have changed, but
-        the client keeps no copy of them, and an engine that cannot fail a load
-        cannot go on correctly: it would compute on KV that was never loaded.
+        Raises ``RuntimeError`` if the client is detached: the server may no longer
+        hold the pins, and the engine cannot fail a load.
         """
+        if not self._attached:
+            raise RuntimeError("KVPoold server detached. All KV cache is lost and prepare_load cannot continue.")
+        commit = self._commits.get(req_id)
+        assert commit is not None and commit.pinned, f"{req_id} has no pinned commit to load from"
         keys = list(keys)
-        committed = self._commits.get(req_id, Counter())
         for key in keys:
-            assert committed[key] > 0, f"{key!r} was not committed by {req_id} this step"
-            committed[key] -= 1
-        reply = self._call(PrepareLoad, req_id=req_id, keys=keys, positions=list(positions))
-        if not isinstance(reply, LoadSpec):
-            raise RuntimeError(f"the pool server did not prepare the load: {reply!r}")
-        return reply.chunk_ids
+            assert commit.to_load[key] > 0, f"{key!r} was not committed by {req_id}"
+            commit.to_load[key] -= 1
+        commit.loaded = True
+        self._session.notify(
+            PrepareLoad(req_id=req_id, keys=keys, positions=list(positions), commit_call_id=commit.submission.call_id)
+        )
+        chunk_ids = commit.chunk_ids
+        return [chunk_ids[key] for key in keys]
 
     def end_step(self) -> None:
-        """Release the step's committed keys that were not loaded. The step's last call."""
-        commits, self._commits = list(self._commits.values()), {}
-        self._release(commits)
-
-    def _release(self, commits: Iterable[Counter[OffloadKey]]) -> None:
-        """Release the pins the commits still hold, in one notice."""
-        total: Counter[OffloadKey] = Counter()
-        for commit in commits:
-            total.update(commit)
-        hits = [(key, count) for key, count in total.items() if count > 0]
-        if hits:
-            self._session.notify(ReleaseHits(hits=hits))
+        """Called last in each step. Releases what each commit loaded in this step
+        did not load, and forgets the commits the server refused. Other commits are
+        kept, since the engine may load them in a later step."""
+        for req_id, commit in list(self._commits.items()):
+            if commit.loaded or commit.refused:
+                self._drop_commit(req_id)
 
     # --- Stores -----------------------------------------------------------------
 
     def prepare_store(
-        self, req_id: str, keys: Sequence[OffloadKey], positions: Sequence[int | None]
-    ) -> StoreSpec | None:
-        """The keys to store, their chunk ids and the keys to offer again; None
-        when the store is skipped: the pool has no space, or the client is
-        detached."""
-        if not self._attached:
+        self,
+        req_id: str,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int | None],
+        groups: Sequence[int],
+        trigger: StoreTrigger,
+        deferrable: bool = False,
+        drain: bool = False,
+    ) -> StorePlan | None:
+        """Ask the server where to store a request's keys. Return the keys to copy
+        now with their chunk ids, and the keys to offer again later; or None if
+        nothing is stored: the pool has no room, or the client is detached.
+
+        ``positions`` and ``groups`` give each key's end-token position and its KV
+        cache group index, as the engine gives them.
+
+        ``trigger`` is why the engine stores the keys, which the server passes on to
+        its manager.
+
+        ``deferrable``: the engine offers the keys again when told to retry, so the
+        client does not wait. The first offer returns "retry every key", and a later
+        offer of the same keys gets the server's reply. Otherwise the client waits
+        for the reply.
+
+        ``drain``: the keys are a finished request's last chunks. The server does
+        not evict the request's earlier chunks to make room for them.
+        """
+        if not self._ready():
             return None
-        reply = self._call(PrepareStore, req_id=req_id, keys=list(keys), positions=list(positions))
+        keys, positions = list(keys), list(positions)
+        if not deferrable:
+            return self._store_now(req_id, keys, positions, trigger, drain)
+        candidates = {
+            key: _Candidate(position, group) for key, position, group in zip(keys, positions, groups, strict=True)
+        }
+        store = self._stores.get(req_id)
+        if store is not None:
+            if store.answers(candidates):
+                reply = store.submission.reply
+                if reply is None:
+                    # The reply is on its way: the next offer gets it.
+                    return _defer_all(keys)
+                # If got reply from server:
+                del self._stores[req_id]
+                if isinstance(reply, StoreSpec):
+                    added = [key for key in keys if key not in store.candidates]
+                    return StorePlan(
+                        keys_to_store=reply.keys_to_store,
+                        chunk_ids=reply.chunk_ids,
+                        # The added keys are retried after the reply's own.
+                        keys_to_retry=reply.keys_to_retry + added,
+                    )
+                if not isinstance(reply, NoSpace):
+                    logger.warning("Skipped a store: the pool server answered %r", reply)
+                return None
+            # Released before the new store is sent, so the server can reserve
+            # those keys' chunks again for it.
+            self._drop_store(req_id)
+        try:
+            submission = self._submit(
+                PrepareStore, req_id=req_id, keys=keys, positions=positions, trigger=trigger, drain=drain
+            )
+        except _NotSent:
+            self._detach()
+            return None
+        self._stores[req_id] = _Store(submission=submission, candidates=candidates)
+        return _defer_all(keys)
+
+    def _store_now(
+        self, req_id: str, keys: list[OffloadKey], positions: list[int | None], trigger: StoreTrigger, drain: bool
+    ) -> StorePlan | None:
+        """Send the store, and wait for its reply."""
+        reply = self._session.call(
+            PrepareStore,
+            timeout_ms=self._call_timeout_ms,
+            req_id=req_id,
+            keys=keys,
+            positions=positions,
+            trigger=trigger,
+            drain=drain,
+        )
+        if reply is None or isinstance(reply, UnknownClient):
+            self._detach()
+            return None
         if isinstance(reply, StoreSpec):
-            return reply
+            return StorePlan(
+                keys_to_store=reply.keys_to_store, chunk_ids=reply.chunk_ids, keys_to_retry=reply.keys_to_retry
+            )
         if not isinstance(reply, NoSpace):
             logger.warning("Skipped a store: the pool server answered %r", reply)
         return None
@@ -278,41 +466,104 @@ class KVPooldClient:
     # --- Completions -------------------------------------------------------------
 
     def complete_transfers(self, transfers: Sequence[CompletedTransfer]) -> None:
-        """The jobs the engine's workers finished, in one notice. An empty list sends nothing."""
+        """Tell the server which jobs the workers finished, in one notice."""
         if transfers:
             self._session.notify(CompleteTransfers(transfers=list(transfers)))
 
     # --- Requests and lifetime ----------------------------------------------------
 
+    def release_preempted(self, req_ids: Iterable[str]) -> None:
+        """Release the commits and stores of preempted requests."""
+        for req_id in req_ids:
+            self._drop_commit(req_id)
+            self._drop_store(req_id)
+
     def request_finished(self, req_id: str) -> None:
-        """Forget the request's lookups, and tell the server."""
-        self._answers.pop(req_id, None)
+        """Forget the request, release its commit and store, and tell the server it
+        finished."""
+        self._lookups.pop(req_id, None)
+        self._drop_commit(req_id)
+        self._drop_store(req_id)
         self._session.notify(RequestFinished(req_id=req_id))
 
     def close(self) -> None:
-        """Close the connection. A scheduler's client whose attach was accepted
-        first sends ``Leave``, which releases the engine's pins and fails its
-        in-flight stores, so it must be closed only once no copy is running.
+        """Close the connection. Call it only once the workers stopped copying.
 
-        It sends ``Leave`` even after it detached: a request that timed out may
-        still have been served, leaving a pin or a write the client never
-        counted, and ``Leave`` releases those too. A GPU worker's client sends
-        nothing: its ``Leave`` would release the whole engine's pins."""
+        A request connection whose attach was accepted first sends ``Leave``, even if
+        it detached since, so the server releases everything the engine holds,
+        including what a timed-out request took. A GPU worker sends nothing, since its ``Leave`` would release
+        the whole engine's state.
+        """
         if self._must_leave:
             self._session.notify(Leave())
             self._attached = self._must_leave = False
         self._session.close()
 
-    # --- Talking to the server ---------------------------------------------------
+    # --- Submissions and their release ---------------------------------------------
 
-    def _call(self, request_type: type, **fields) -> FromServer | None:
-        """Send a request; on no reply, or on an answer that means the server does
-        not know this engine, mark the client detached."""
-        reply = self._session.call(request_type, timeout_ms=self._call_timeout_ms, **fields)
-        if reply is None or isinstance(reply, UnknownClient):
-            self._detach()
-        return reply
+    def _submit(self, request_type: type, **fields) -> _Submission:
+        """Send a request without waiting for its reply, and record its submission.
+        Raises ``_NotSent`` if it could not be sent."""
+        call_id = self._session.submit(request_type, self._submit_timeout_ms, **fields)
+        if call_id is None:
+            raise _NotSent
+        submission = self._submissions[call_id] = _Submission(call_id)
+        return submission
+
+    def _ready(self) -> bool:
+        """Apply the replies that arrived, and return whether the client is attached."""
+        if self._attached:
+            self._collect()
+        return self._attached
+
+    def _collect(self) -> None:
+        """Put each reply that arrived on its submission. A missing reply, or
+        ``UnknownClient``, detaches the client."""
+        for call_id, reply in self._session.take_replies().items():
+            submission = self._submissions.pop(call_id, None)
+            if reply is None or isinstance(reply, UnknownClient):
+                self._detach()
+                return
+            if submission is not None:
+                submission.reply = reply
+
+    def _drop_commit(self, req_id: str) -> None:
+        """Forget the request's commit, releasing the pins no load took."""
+        commit = self._commits.pop(req_id, None)
+        if commit is not None and any(commit.to_load.values()):
+            self._release(commit.submission)
+
+    def _drop_store(self, req_id: str) -> None:
+        """Forget the request's pending store, releasing its reserved chunks."""
+        store = self._stores.pop(req_id, None)
+        if store is not None:
+            self._release(store.submission)
+
+    def _release(self, submission: _Submission) -> None:
+        """Send ``Release`` for the submission, unless its reply shows the server
+        holds nothing for it."""
+        if submission.reply is None or isinstance(submission.reply, Committed | StoreSpec):
+            self._session.notify(Release(call_id=submission.call_id))
+
+    def _detach(self) -> None:
+        """Detach for good, logging it once. Drops all state without releasing it:
+        ``Leave`` does that at close."""
+        self._submissions.clear()
+        self._lookups.clear()
+        self._commits.clear()
+        self._stores.clear()
+        if self._attached:
+            logger.warning(
+                "Serving without the shared CPU pool: the pool server did not answer or does not know this engine"
+            )
+        self._attached = False
 
 
 def warn_without_pool(reason: str) -> None:
+    """Log that the engine serves without the pool, and why."""
     logger.warning("Serving without the shared CPU pool: %s", reason)
+
+
+def _defer_all(keys: list[OffloadKey]) -> StorePlan:
+    """A plan that stores nothing now, and has the engine offer every key again."""
+    return StorePlan(keys_to_store=[], chunk_ids=[], keys_to_retry=keys)

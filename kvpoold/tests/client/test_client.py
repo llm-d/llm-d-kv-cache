@@ -33,7 +33,6 @@ from kvpoold.api.v1 import (
     CompleteTransfers,
     FromServer,
     Leave,
-    LoadSpec,
     Lookup,
     LookupOk,
     LookupResult,
@@ -43,7 +42,7 @@ from kvpoold.api.v1 import (
     PrepareLoad,
     PrepareStore,
     Refused,
-    ReleaseHits,
+    Release,
     Request,
     RequestFinished,
     ShmFileRegion,
@@ -70,9 +69,7 @@ def serve_everything(message: Request) -> FromServer:
         case Lookup():
             return LookupOk(call_id=message.call_id, result="hit")
         case CommitHits():
-            return Committed(call_id=message.call_id)
-        case PrepareLoad():
-            return LoadSpec(call_id=message.call_id, chunk_ids=list(range(len(message.keys))))
+            return Committed(call_id=message.call_id, chunk_ids=list(range(len(message.keys))))
         case PrepareStore():
             return StoreSpec(
                 call_id=message.call_id,
@@ -118,13 +115,13 @@ class FakeServer:
         """The messages of ``message_type`` received so far."""
         return [m for m in self.received if isinstance(m, message_type)]
 
-    def of_type(self, message_type: type, timeout_s: float = 5.0) -> list:
+    def of_type(self, message_type: type, timeout_s: float = 5.0, count: int = 1) -> list:
         """The messages of ``message_type`` received so far, waiting up to
-        ``timeout_s`` for the first."""
+        ``timeout_s`` for the first ``count``."""
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             found = self.sent(message_type)
-            if found:
+            if len(found) >= count:
                 return found
             time.sleep(0.01)
         return []
@@ -231,39 +228,48 @@ def test_a_detached_client_misses_without_asking_the_server(server, make_client)
     assert server.sent(Lookup) == []
 
 
+def pin(client: KVPooldClient, req_id: str, keys: list[OffloadKey]) -> None:
+    """Commit the request to the keys as vLLM does: commit, wait for the reply, and
+    commit again, which the reply answers."""
+    assert client.commit_hits(req_id, keys)
+    roundtrip(client)
+    assert client.commit_hits(req_id, keys)
+
+
 def test_a_lookup_retries_until_its_reply_arrives(server, scheduler):
     assert scheduler.lookup("req-1", KEY_A) == "retry"
     [lookup] = server.of_type(Lookup)
     assert (lookup.req_id, lookup.key) == ("req-1", KEY_A)
-    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    # Readable on the server, and not pinned by the request's commit yet.
+    assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
 
 
 def test_a_key_is_asked_about_once_however_many_times_it_is_looked_up(server, scheduler):
     for _ in range(5):
         assert scheduler.lookup("req-1", KEY_A) == "retry"
-    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
     for _ in range(5):
-        assert scheduler.lookup("req-1", KEY_A) == "hit"
+        assert scheduler.lookup("req-1", KEY_A) == "hit_pending"
     scheduler.end_step()
-    assert scheduler.lookup("req-1", KEY_A) == "hit"
+    assert scheduler.lookup("req-1", KEY_A) == "hit_pending"
     assert len(server.sent(Lookup)) == 1
 
 
-def test_a_hit_pending_key_is_asked_about_again(server, scheduler):
+def test_a_key_the_server_has_as_pending_is_asked_about_again(server, scheduler):
     server.handler = lambda m: (
         LookupOk(call_id=m.call_id, result="hit_pending") if isinstance(m, Lookup) else serve_everything(m)
     )
     assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
     server.handler = serve_everything
-    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
     assert len(server.sent(Lookup)) == 2
 
 
 def test_a_finished_request_forgets_its_lookups(server, scheduler):
-    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    settle(scheduler, "req-1", KEY_A)
     scheduler.request_finished("req-1")
     assert scheduler.lookup("req-1", KEY_A) == "retry"
-    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    settle(scheduler, "req-1", KEY_A)
     assert len(server.sent(Lookup)) == 2
 
 
@@ -272,7 +278,7 @@ def test_a_reply_that_arrives_after_its_request_finished_is_dropped(server, sche
     server.of_type(Lookup)
     time.sleep(0.1)  # the reply is in the client's socket, not taken yet
     scheduler.request_finished("req-1")
-    assert settle(scheduler, "req-2", KEY_B) == "hit"  # takes req-1's reply too
+    assert settle(scheduler, "req-2", KEY_B) == "hit_pending"  # takes req-1's reply too
     assert scheduler.lookup("req-1", KEY_A) == "retry"
 
 
@@ -290,69 +296,106 @@ def test_lookups_that_detach_together_miss(server, make_client, reply):
     assert client.lookup("req-1", KEY_B) == "miss"
 
 
-def test_lookups_release_nothing_at_the_end_of_the_step(server, scheduler):
+def test_lookups_release_nothing(server, scheduler):
     scheduler.lookup("req-1", KEY_A)
     scheduler.end_step()
-    assert settle(scheduler, "req-1", KEY_A) == "hit"
+    settle(scheduler, "req-1", KEY_A)
     scheduler.end_step()
     scheduler.request_finished("req-1")
-    server.of_type(RequestFinished)  # sent after any ReleaseHits, on the same socket
-    assert server.sent(ReleaseHits) == []
+    server.of_type(RequestFinished)  # sent after any Release, on the same socket
+    assert server.sent(Release) == []
 
 
-def test_committed_keys_not_loaded_are_released_at_the_end_of_the_step(server, scheduler):
+# --- Commits ------------------------------------------------------------------------
+
+
+def test_a_commit_is_taken_at_once_and_its_keys_hit_once_its_reply_pins_them(server, scheduler):
+    assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
     assert scheduler.commit_hits("req-1", [KEY_A, KEY_B])
-    assert scheduler.commit_hits("req-2", [KEY_A])
-    assert scheduler.prepare_load("req-1", [KEY_B], [16]) == [0]
-    scheduler.end_step()
-    [release] = server.of_type(ReleaseHits)
-    assert release.hits == [(KEY_A, 2)]
-
-
-def test_a_step_with_every_committed_key_loaded_releases_nothing(server, scheduler):
-    scheduler.commit_hits("req-1", [KEY_A])
-    scheduler.prepare_load("req-1", [KEY_A], [None])
-    scheduler.end_step()
-    scheduler.complete_transfers([CompletedTransfer(keys=[KEY_A], store=False, success=True)])
-    server.of_type(CompleteTransfers)  # sent after any ReleaseHits, on the same socket
-    assert server.sent(ReleaseHits) == []
-
-
-def test_a_commit_sends_the_request_and_its_keys(server, scheduler):
-    scheduler.commit_hits("req-1", [KEY_A, KEY_B])
-    [commit] = server.of_type(CommitHits)
+    roundtrip(scheduler)
+    [commit] = server.sent(CommitHits)
     assert (commit.req_id, commit.keys) == ("req-1", [KEY_A, KEY_B])
 
+    assert scheduler.lookup("req-1", KEY_A) == "hit"
+    # Committed again to the same keys, the reply answers without another commit.
+    assert scheduler.commit_hits("req-1", [KEY_A, KEY_B])
+    assert len(server.sent(CommitHits)) == 1
 
-def test_a_commit_the_server_does_not_pin_pins_nothing(server, scheduler):
-    server.handler = lambda m: NotCommitted(call_id=m.call_id)
+
+def test_a_commit_before_its_reply_is_taken_again_without_sending_again(server, scheduler):
+    server.handler = lambda m: None if isinstance(m, CommitHits) else serve_everything(m)
+    settle(scheduler, "req-1", KEY_A)
+    assert scheduler.commit_hits("req-1", [KEY_A])
+    assert scheduler.commit_hits("req-1", [KEY_A])
+    roundtrip(scheduler)
+    assert len(server.sent(CommitHits)) == 1
+    assert scheduler.lookup("req-1", KEY_A) == "hit_pending"
+
+
+def test_a_commit_to_fewer_keys_than_one_waiting_for_its_reply_is_taken_without_sending(server, scheduler):
+    server.handler = lambda m: None if isinstance(m, CommitHits) else serve_everything(m)
+    assert scheduler.commit_hits("req-1", [KEY_A, KEY_B])
+    assert scheduler.commit_hits("req-1", [KEY_A])
+    roundtrip(scheduler)
+    assert len(server.sent(CommitHits)) == 1
+    assert server.sent(Release) == []
+
+
+def test_a_commit_the_server_does_not_pin_is_refused_on_the_next_commit(server, scheduler):
+    server.handler = lambda m: NotCommitted(call_id=m.call_id) if isinstance(m, CommitHits) else serve_everything(m)
+    settle(scheduler, "req-1", KEY_A)
+    assert scheduler.commit_hits("req-1", [KEY_A])
+    roundtrip(scheduler)
+
     assert not scheduler.commit_hits("req-1", [KEY_A])
+    assert scheduler.lookup("req-1", KEY_A) == "hit_pending"
     assert scheduler.attached
-    with pytest.raises(AssertionError, match="was not committed"):
+    with pytest.raises(AssertionError, match="no pinned commit"):
         scheduler.prepare_load("req-1", [KEY_A], [None])
-
-
-def test_an_empty_commit_releases_the_requests_commit_at_once(server, scheduler):
-    scheduler.commit_hits("req-1", [KEY_A])
-    assert not scheduler.commit_hits("req-1", [])
-    [release] = server.of_type(ReleaseHits)
-    assert release.hits == [(KEY_A, 1)]
-    assert len(server.sent(CommitHits)) == 1  # the empty one is not sent
-
+    # The server pinned nothing, so nothing is released.
     scheduler.end_step()
     scheduler.request_finished("req-1")
     server.of_type(RequestFinished)
-    assert len(server.sent(ReleaseHits)) == 1
+    assert server.sent(Release) == []
 
 
-def test_a_new_commit_releases_the_earlier_one_after_pinning(server, scheduler):
+def test_a_commit_to_keys_its_pinned_commit_holds_is_answered_from_it(server, scheduler):
+    pin(scheduler, "req-1", [KEY_A, KEY_B])
+    assert scheduler.commit_hits("req-1", [KEY_A])
+    assert len(server.sent(CommitHits)) == 1
+
+
+def test_an_empty_commit_releases_the_requests_commit_at_once(server, scheduler):
+    pin(scheduler, "req-1", [KEY_A])
+    [commit] = server.sent(CommitHits)
+    assert not scheduler.commit_hits("req-1", [])
+    [release] = server.of_type(Release)
+    assert release.call_id == commit.call_id
+    assert len(server.sent(CommitHits)) == 1  # the empty one is not sent
+
+
+def test_a_commit_to_other_keys_releases_the_earlier_one_after_sending(server, scheduler):
     scheduler.commit_hits("req-1", [KEY_A])
     scheduler.commit_hits("req-1", [KEY_A, KEY_B])
-    [release] = server.of_type(ReleaseHits)
-    assert release.hits == [(KEY_A, 1)]
+    [first, _] = server.of_type(CommitHits, count=2)
+    [release] = server.of_type(Release)
+    assert release.call_id == first.call_id
     # The second commit reached the server before the release, so KEY_A stayed pinned.
-    order = [type(m) for m in server.received if isinstance(m, CommitHits | ReleaseHits)]
-    assert order == [CommitHits, CommitHits, ReleaseHits]
+    order = [type(m) for m in server.received if isinstance(m, CommitHits | Release)]
+    assert order == [CommitHits, CommitHits, Release]
+
+
+@pytest.mark.parametrize("how", ["finished", "preempted"])
+def test_a_commit_is_released_when_its_request_finishes_or_is_preempted_even_before_its_reply(server, scheduler, how):
+    server.handler = lambda m: None if isinstance(m, CommitHits) else serve_everything(m)
+    scheduler.commit_hits("req-1", [KEY_A])
+    [commit] = server.of_type(CommitHits)
+    if how == "finished":
+        scheduler.request_finished("req-1")
+    else:
+        scheduler.release_preempted(["req-1"])
+    [release] = server.of_type(Release)
+    assert release.call_id == commit.call_id
 
 
 def test_a_detached_client_commits_nothing(server, make_client):
@@ -362,25 +405,73 @@ def test_a_detached_client_commits_nothing(server, make_client):
     assert server.sent(CommitHits) == []
 
 
-def test_a_load_of_a_key_the_request_did_not_commit_is_a_bug(scheduler):
-    scheduler.lookup("req-1", KEY_A)  # a lookup is not a commit
-    scheduler.commit_hits("req-2", [KEY_A])  # nor is another request's commit
-    with pytest.raises(AssertionError, match="was not committed by req-1"):
-        scheduler.prepare_load("req-1", [KEY_A], [None])
+# --- Loads ----------------------------------------------------------------------------
 
 
-def test_a_load_the_server_does_not_prepare_raises(server, scheduler):
-    scheduler.commit_hits("req-1", [KEY_A])
-    server.handler = lambda m: Refused(call_id=m.call_id, reason="not pinned")
-    with pytest.raises(RuntimeError, match="did not prepare the load"):
-        scheduler.prepare_load("req-1", [KEY_A], [None])
+def test_a_load_returns_its_commits_chunk_ids_and_names_the_commit(server, scheduler):
+    server.handler = lambda m: (
+        Committed(call_id=m.call_id, chunk_ids=[7, 3]) if isinstance(m, CommitHits) else serve_everything(m)
+    )
+    pin(scheduler, "req-1", [KEY_A, KEY_B])
+    [commit] = server.sent(CommitHits)
+    server.handler = lambda m: None  # the load waits for nothing
 
+    assert scheduler.prepare_load("req-1", [KEY_B, KEY_A], [None, 16]) == [3, 7]
 
-def test_prepare_load_sends_the_keys_with_their_positions(server, scheduler):
-    scheduler.commit_hits("req-1", [KEY_A, KEY_B])
-    scheduler.prepare_load("req-1", [KEY_A, KEY_B], [16, None])
     [load] = server.of_type(PrepareLoad)
-    assert (load.req_id, load.keys, load.positions) == ("req-1", [KEY_A, KEY_B], [16, None])
+    assert (load.req_id, load.keys, load.positions, load.commit_call_id) == (
+        "req-1",
+        [KEY_B, KEY_A],
+        [None, 16],
+        commit.call_id,
+    )
+    assert scheduler.attached
+
+
+def test_a_load_of_a_key_the_request_did_not_commit_is_a_bug(server, scheduler):
+    pin(scheduler, "req-1", [KEY_A])
+    pin(scheduler, "req-2", [KEY_B])  # another request's commit is not this one's
+    with pytest.raises(AssertionError, match="was not committed by req-1"):
+        scheduler.prepare_load("req-1", [KEY_B], [None])
+
+
+def test_a_load_raises_when_the_client_has_detached(server, scheduler):
+    pin(scheduler, "req-1", [KEY_A])
+    server.handler = lambda m: UnknownClient(call_id=m.call_id)
+    assert scheduler.prepare_store("req-1", [KEY_B], [None], [0], "on_compute") is None  # the server lost the engine
+    assert not scheduler.attached
+    # Matched on the call it names, not the wording, which is prose.
+    with pytest.raises(RuntimeError, match="prepare_load"):
+        scheduler.prepare_load("req-1", [KEY_A], [None])
+
+
+def test_the_end_of_the_step_releases_what_its_load_did_not_take(server, scheduler):
+    pin(scheduler, "req-1", [KEY_A, KEY_B])
+    [commit] = server.sent(CommitHits)
+    scheduler.prepare_load("req-1", [KEY_B], [None])
+    scheduler.end_step()
+    [release] = server.of_type(Release)
+    assert release.call_id == commit.call_id
+
+
+def test_a_load_that_takes_every_key_releases_nothing(server, scheduler):
+    pin(scheduler, "req-1", [KEY_A])
+    scheduler.prepare_load("req-1", [KEY_A], [None])
+    scheduler.end_step()
+    scheduler.complete_transfers([CompletedTransfer(keys=[KEY_A], store=False, success=True)])
+    server.of_type(CompleteTransfers)  # sent after any Release, on the same socket
+    assert server.sent(Release) == []
+
+
+def test_a_pinned_commit_not_loaded_yet_outlives_its_step(server, scheduler):
+    # vLLM may load in a later step, as with a deferred async load.
+    pin(scheduler, "req-1", [KEY_A])
+    scheduler.end_step()
+    settle(scheduler, "req-1", KEY_A)
+    assert scheduler.lookup("req-1", KEY_A) == "hit"
+    assert scheduler.prepare_load("req-1", [KEY_A], [None]) == [0]
+    assert server.sent(Release) == []
+    assert len(server.sent(CommitHits)) == 1
 
 
 # --- Stores -----------------------------------------------------------------------
@@ -388,22 +479,189 @@ def test_prepare_load_sends_the_keys_with_their_positions(server, scheduler):
 
 def test_prepare_store_returns_the_keys_to_store_their_chunks_and_the_keys_to_retry(server, scheduler):
     server.handler = lambda m: StoreSpec(call_id=m.call_id, keys_to_store=[KEY_A], chunk_ids=[3], keys_to_retry=[KEY_B])
-    spec = scheduler.prepare_store("req-1", [KEY_A, KEY_B], [16, 32])
+    spec = scheduler.prepare_store("req-1", [KEY_A, KEY_B], [16, 32], [0, 0], "on_compute")
     assert spec is not None
     assert (spec.keys_to_store, spec.chunk_ids, spec.keys_to_retry) == ([KEY_A], [3], [KEY_B])
 
 
 def test_a_store_without_space_is_skipped(server, scheduler):
     server.handler = lambda m: NoSpace(call_id=m.call_id)
-    assert scheduler.prepare_store("req-1", [KEY_A], [16]) is None
+    assert scheduler.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
     assert scheduler.attached
 
 
 def test_a_detached_client_skips_every_store(server, make_client):
     client = make_client()
-    assert client.prepare_store("req-1", [KEY_A], [16]) is None
+    assert client.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
     client.attach(rank=0)  # a round trip on the same socket, after the store would have gone out
     assert server.sent(PrepareStore) == []
+
+
+def chunk(n: int, group: int = 0) -> OffloadKey:
+    """A key of KV cache group ``group``: a block hash, then the group index."""
+    return bytes([n]) * 32 + group.to_bytes(4, "big")
+
+
+def roundtrip(client: KVPooldClient) -> None:
+    """Return once the server has answered everything the client sent before."""
+    assert client._session.call(Lookup, timeout_ms=2000, req_id="barrier", key=KEY_A) is not None
+
+
+def store_spec(stored: int, retried: int = 0):
+    """A server that stores the first ``stored`` offered keys and retries the next ``retried``."""
+
+    def answer(m: Request) -> FromServer:
+        if isinstance(m, PrepareStore):
+            return StoreSpec(
+                call_id=m.call_id,
+                keys_to_store=m.keys[:stored],
+                chunk_ids=list(range(stored)),
+                keys_to_retry=m.keys[stored : stored + retried],
+            )
+        return serve_everything(m)
+
+    return answer
+
+
+def test_a_deferrable_store_is_answered_retry_and_then_from_the_reply(server, scheduler):
+    keys = [chunk(1), chunk(2)]
+    first = scheduler.prepare_store("req-1", keys, [16, 32], [0] * len(keys), "on_compute", deferrable=True)
+    assert first is not None
+    assert (first.keys_to_store, first.chunk_ids, first.keys_to_retry) == ([], [], keys)
+    roundtrip(scheduler)
+
+    second = scheduler.prepare_store("req-1", keys, [16, 32], [0] * len(keys), "on_compute", deferrable=True)
+    assert second is not None
+    assert (second.keys_to_store, second.chunk_ids, second.keys_to_retry) == (keys, [0, 1], [])
+    assert len(server.sent(PrepareStore)) == 1
+
+
+def test_an_offer_before_the_reply_arrives_is_answered_retry_again_and_sends_nothing(server, scheduler):
+    server.handler = lambda m: None if isinstance(m, PrepareStore) else serve_everything(m)
+    keys = [chunk(1)]
+    scheduler.prepare_store("req-1", keys, [16], [0] * len(keys), "on_compute", deferrable=True)
+    again = scheduler.prepare_store("req-1", keys, [16], [0] * len(keys), "on_compute", deferrable=True)
+    assert again is not None
+    assert (again.keys_to_store, again.keys_to_retry) == ([], keys)
+    roundtrip(scheduler)
+    assert len(server.sent(PrepareStore)) == 1
+    assert server.sent(Release) == []
+
+
+def test_later_chunks_of_the_offer_are_retried_after_the_replys_keys_to_retry(server, scheduler):
+    server.handler = store_spec(stored=1, retried=1)
+    scheduler.prepare_store("req-1", [chunk(1), chunk(2)], [16, 32], [0, 0], "on_compute", deferrable=True)
+    roundtrip(scheduler)
+
+    plan = scheduler.prepare_store(
+        "req-1", [chunk(1), chunk(2), chunk(3)], [16, 32, 48], [0, 0, 0], "on_compute", deferrable=True
+    )
+
+    assert plan is not None
+    assert (plan.keys_to_store, plan.keys_to_retry) == ([chunk(1)], [chunk(2), chunk(3)])
+
+
+def test_another_groups_chunks_extend_the_offer(server, scheduler):
+    scheduler.prepare_store("req-1", [chunk(1, group=0)], [64], [0], "on_compute", deferrable=True)
+    roundtrip(scheduler)
+
+    # Group 1's chunk ends before group 0's, and group 1 had no keys in the offer.
+    plan = scheduler.prepare_store(
+        "req-1", [chunk(1, group=0), chunk(2, group=1)], [64, 16], [0, 1], "on_compute", deferrable=True
+    )
+
+    assert plan is not None
+    assert (plan.keys_to_store, plan.keys_to_retry) == ([chunk(1, group=0)], [chunk(2, group=1)])
+
+
+@pytest.mark.parametrize(
+    ("keys", "positions"),
+    [
+        ([chunk(2)], [32]),  # an earlier key dropped
+        ([chunk(0), chunk(1), chunk(2)], [8, 16, 32]),  # a key added before the others of its group
+        ([chunk(1), chunk(2), chunk(3)], [16, 32, None]),  # a key added with no position
+    ],
+    ids=["dropped", "before", "no-position"],
+)
+def test_another_offer_gives_the_reservation_back_and_is_sent_again(server, scheduler, keys, positions):
+    scheduler.prepare_store("req-1", [chunk(1), chunk(2)], [16, 32], [0, 0], "on_compute", deferrable=True)
+    roundtrip(scheduler)
+    [first] = server.sent(PrepareStore)
+
+    plan = scheduler.prepare_store("req-1", keys, positions, [0] * len(keys), "on_compute", deferrable=True)
+
+    assert plan is not None
+    assert (plan.keys_to_store, plan.keys_to_retry) == ([], keys)
+    roundtrip(scheduler)
+    [abandon] = server.sent(Release)
+    assert abandon.call_id == first.call_id
+    # The reservation is given back before the new offer reserves anything.
+    order = [type(m) for m in server.received if isinstance(m, PrepareStore | Release)]
+    assert order == [PrepareStore, Release, PrepareStore]
+
+
+def test_the_same_keys_with_no_positions_take_the_reply(server, scheduler):
+    scheduler.prepare_store("req-1", [chunk(1)], [None], [0], "on_compute", deferrable=True)
+    roundtrip(scheduler)
+    plan = scheduler.prepare_store("req-1", [chunk(1)], [None], [0], "on_compute", deferrable=True)
+    assert plan is not None
+    assert plan.keys_to_store == [chunk(1)]
+    assert server.sent(Release) == []
+
+
+def test_a_deferrable_store_without_space_is_skipped_on_the_next_offer(server, scheduler):
+    server.handler = lambda m: NoSpace(call_id=m.call_id) if isinstance(m, PrepareStore) else serve_everything(m)
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
+    roundtrip(scheduler)
+    assert scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True) is None
+    # Nothing was reserved, so nothing is given back.
+    roundtrip(scheduler)
+    assert server.sent(Release) == []
+
+
+def test_a_finished_or_preempted_request_gives_its_reservation_back(server, scheduler):
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
+    scheduler.prepare_store("req-2", [chunk(2)], [16], [0], "on_compute", deferrable=True)
+    roundtrip(scheduler)
+    calls = {m.req_id: m.call_id for m in server.sent(PrepareStore)}
+
+    scheduler.release_preempted(["req-2"])
+    scheduler.request_finished("req-1")
+
+    server.of_type(RequestFinished)
+    assert [m.call_id for m in server.sent(Release)] == [calls["req-2"], calls["req-1"]]
+    order = [type(m) for m in server.received if isinstance(m, Release | RequestFinished)]
+    assert order == [Release, Release, RequestFinished]
+
+
+def test_a_reply_to_a_store_given_back_is_dropped(server, scheduler):
+    replies: list[Request] = []
+    server.handler = lambda m: replies.append(m) if isinstance(m, PrepareStore) else serve_everything(m)
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
+    scheduler.request_finished("req-1")
+    # The reply arrives after the client gave the store back.
+    server.handler = serve_everything
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
+    roundtrip(scheduler)
+    plan = scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
+    assert plan is not None and plan.keys_to_store == [chunk(1)]
+
+
+def test_a_deferrable_drain_is_sent_without_waiting_and_names_itself_a_drain(server, scheduler):
+    plan = scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True, drain=True)
+    assert plan is not None
+    assert (plan.keys_to_store, plan.keys_to_retry) == ([], [chunk(1)])
+    [sent] = server.of_type(PrepareStore)
+    assert sent.drain
+
+
+def test_a_store_that_waits_keeps_the_requests_store(server, scheduler):
+    scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
+    scheduler.prepare_store("req-1", [chunk(9)], [None], [0], "on_compute")  # a hand-off of a state block
+    roundtrip(scheduler)
+    assert server.sent(Release) == []
+    plan = scheduler.prepare_store("req-1", [chunk(1)], [16], [0], "on_compute", deferrable=True)
+    assert plan is not None and plan.keys_to_store == [chunk(1)]
 
 
 def test_a_steps_transfers_go_in_one_notice_in_order(server, scheduler):
@@ -454,7 +712,7 @@ def test_a_client_whose_server_is_gone_misses_and_skips_stores_without_waiting(s
     start = time.monotonic()
     assert scheduler.lookup("req-1", KEY_A) == "miss"
     assert not scheduler.attached
-    assert scheduler.prepare_store("req-1", [KEY_A], [16]) is None
+    assert scheduler.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
     assert time.monotonic() - start < 0.2  # the call timeout
 
 
@@ -466,19 +724,21 @@ def test_a_detached_client_stays_detached_when_the_server_is_back(server, schedu
     server.handler = serve_everything
     assert not scheduler.attached
     assert scheduler.lookup("req-2", KEY_A) == "miss"
-    assert scheduler.prepare_store("req-2", [KEY_A], [16]) is None
+    assert scheduler.prepare_store("req-2", [KEY_A], [16], [0], "on_compute") is None
     assert len(server.of_type(Attach)) == 1
 
 
-def test_a_detached_client_still_releases_the_steps_commits(server, scheduler):
-    assert scheduler.commit_hits("req-1", [KEY_A])
+def test_a_detached_client_drops_its_commits_without_releasing_them(server, scheduler):
+    # Leave, at close, releases what the server still holds for the engine.
+    pin(scheduler, "req-1", [KEY_A])
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
     scheduler.lookup("req-2", KEY_B)
     scheduler.end_step()
     assert settle(scheduler, "req-2", KEY_B) == "miss"
     assert not scheduler.attached
-    [release] = server.of_type(ReleaseHits)
-    assert release.hits == [(KEY_A, 1)]
+    scheduler.request_finished("req-1")
+    server.of_type(RequestFinished)
+    assert server.sent(Release) == []
 
 
 # --- Close ------------------------------------------------------------------------

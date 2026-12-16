@@ -20,10 +20,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The vLLM commit kvpoold is tested with (docs/upstream-versions.md):
-  # vllm-project/vllm#70192's merge commit, which no release has. vLLM
-  # publishes a wheel for every main commit at https://wheels.vllm.ai/<commit>.
-  VLLM_COMMIT: 2bb7eba33984ce19999b3118142b1a32b2f2cb37
+  # The vLLM commit kvpoold is tested with (docs/upstream-versions.md), a main
+  # commit no release has. vLLM publishes a wheel for every main commit at
+  # https://wheels.vllm.ai/<commit>.
+  VLLM_COMMIT: cf0b43a3c2d5a4602d8c89bc8e4fd12e21526a1c
 
 jobs:
   test:

@@ -19,14 +19,13 @@ from kvpoold.api.v1 import (
     CompletedTransfer,
     CompleteTransfers,
     Leave,
-    LoadSpec,
     Lookup,
     LookupOk,
     NotCommitted,
     PrepareLoad,
     PrepareStore,
     Refused,
-    ReleaseHits,
+    Release,
     RequestFinished,
     StoreSpec,
     UnknownClient,
@@ -53,10 +52,12 @@ def test_a_stored_key_is_a_hit_that_loads_from_its_chunk(tier, engine):
 
     assert [lookup(scheduler, "r2", i) for i in (0, 1)] == ["hit", "hit"]
     assert read_stats(tier, scheduler)["client_pins"] == 0  # a lookup pins nothing
-    assert commit(scheduler, "r2", [0, 1])
-    loaded = scheduler.call(PrepareLoad, req_id="r2", keys=[key(0), key(1)], positions=[None, None])
-    assert isinstance(loaded, LoadSpec)
-    assert loaded.chunk_ids == stored.chunk_ids
+    committed = commit(scheduler, "r2", [0, 1])
+    assert committed is not None
+    assert committed.chunk_ids == stored.chunk_ids
+    scheduler.send(
+        PrepareLoad(req_id="r2", keys=[key(0), key(1)], positions=[None, None], commit_call_id=committed.call_id)
+    )
     assert read_stats(tier, scheduler)["client_pins"] == 2
 
     scheduler.send(CompleteTransfers(transfers=[CompletedTransfer(keys=[key(0), key(1)], store=False, success=True)]))
@@ -69,7 +70,7 @@ def test_a_stored_key_is_a_hit_that_loads_from_its_chunk(tier, engine):
 
 def test_a_key_being_stored_is_a_pending_hit(engine):
     scheduler = engine()
-    scheduler.call(PrepareStore, req_id="r1", keys=[key(0)], positions=[None])
+    scheduler.call(PrepareStore, req_id="r1", keys=[key(0)], positions=[None], trigger="on_compute")
     assert lookup(scheduler, "r2", 0) == "hit_pending"
 
 
@@ -81,13 +82,28 @@ def test_a_commit_of_a_key_that_is_not_readable_pins_nothing(tier, engine):
     assert read_stats(tier, scheduler)["client_pins"] == 0
 
 
-def test_committed_keys_not_loaded_are_released_at_the_end_of_the_step(tier, engine):
+def test_a_released_commit_releases_its_pins_and_only_its_own(tier, engine):
     scheduler = engine()
     store(scheduler, "r1", [0])
-    assert commit(scheduler, "r2", [0])
-    assert commit(scheduler, "r3", [0])
+    first = commit(scheduler, "r2", [0])
+    second = commit(scheduler, "r3", [0])
+    assert first is not None and second is not None
     assert read_stats(tier, scheduler)["client_pins"] == 2
-    scheduler.send(ReleaseHits(hits=[(key(0), 2)]))
+    scheduler.send(Release(call_id=first.call_id))
+    assert read_stats(tier, scheduler)["client_pins"] == 1
+    scheduler.send(Release(call_id=second.call_id))
+    assert read_stats(tier, scheduler)["client_pins"] == 0
+
+
+def test_a_released_commit_keeps_the_pins_its_load_took(tier, engine):
+    scheduler = engine()
+    store(scheduler, "r1", [0, 1])
+    committed = commit(scheduler, "r2", [0, 1])
+    assert committed is not None
+    scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None], commit_call_id=committed.call_id))
+    scheduler.send(Release(call_id=committed.call_id))
+    assert read_stats(tier, scheduler)["client_pins"] == 1  # key 0's, until its load completes
+    scheduler.send(CompleteTransfers(transfers=[CompletedTransfer(keys=[key(0)], store=False, success=True)]))
     assert read_stats(tier, scheduler)["client_pins"] == 0
 
 
@@ -98,11 +114,22 @@ def test_engines_share_hits(engine):
     assert lookup(b, "r2", 0) == "hit"
 
 
+def test_a_released_store_frees_its_chunks(tier, engine):
+    scheduler = engine()
+    reply = scheduler.call(PrepareStore, req_id="r1", keys=[key(0)], positions=[None], trigger="on_compute")
+    assert isinstance(reply, StoreSpec)
+    scheduler.send(Release(call_id=reply.call_id))
+    values = read_stats(tier, scheduler)
+    assert values["client_writes"] == 0
+    assert values["num_free_chunks"] == POOL_CHUNKS
+    assert lookup(scheduler, "r2", 0) == "miss"
+
+
 def test_a_store_while_every_chunk_is_pinned_stores_nothing_and_retries_the_offer(engine):
     scheduler = engine()
     store(scheduler, "r1", list(range(POOL_CHUNKS)))
     assert commit(scheduler, "r2", list(range(POOL_CHUNKS)))
-    reply = scheduler.call(PrepareStore, req_id="r3", keys=[key(100)], positions=[None])
+    reply = scheduler.call(PrepareStore, req_id="r3", keys=[key(100)], positions=[None], trigger="on_compute")
     assert isinstance(reply, StoreSpec)
     assert (reply.keys_to_store, reply.chunk_ids, reply.keys_to_retry) == ([], [], [key(100)])
 
@@ -110,9 +137,10 @@ def test_a_store_while_every_chunk_is_pinned_stores_nothing_and_retries_the_offe
 def test_one_notice_completes_loads_and_stores_in_order(tier, engine):
     scheduler = engine()
     store(scheduler, "r1", [0])
-    assert commit(scheduler, "r2", [0])
-    assert isinstance(scheduler.call(PrepareLoad, req_id="r2", keys=[key(0)], positions=[None]), LoadSpec)
-    scheduler.call(PrepareStore, req_id="r3", keys=[key(1), key(2)], positions=[None, None])
+    committed = commit(scheduler, "r2", [0])
+    assert committed is not None
+    scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None], commit_call_id=committed.call_id))
+    scheduler.call(PrepareStore, req_id="r3", keys=[key(1), key(2)], positions=[None, None], trigger="on_compute")
     assert read_stats(tier, scheduler)["client_writes"] == 2
 
     scheduler.send(
@@ -131,11 +159,27 @@ def test_one_notice_completes_loads_and_stores_in_order(tier, engine):
     assert [lookup(scheduler, "r4", i) for i in (1, 2)] == ["hit", "miss"]
 
 
-def test_a_load_of_a_key_that_is_not_committed_is_refused(engine):
+def test_a_load_of_a_key_that_is_not_committed_is_not_recorded(tier, engine):
     scheduler = engine()
     store(scheduler, "r1", [0])
     lookup(scheduler, "r2", 0)  # a lookup is not a commit
-    assert isinstance(scheduler.call(PrepareLoad, req_id="r2", keys=[key(0)], positions=[None]), Refused)
+    scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None], commit_call_id=99))
+    barrier(scheduler)
+    chunk = tier.server.pool.manager._policy.get(key(0))
+    assert chunk is not None and not chunk.ever_used
+
+
+def test_a_load_is_recorded_as_a_use_of_its_keys(tier, engine):
+    scheduler = engine()
+    store(scheduler, "r1", [0])
+    committed = commit(scheduler, "r2", [0])
+    assert committed is not None
+    barrier(scheduler)
+    chunk = tier.server.pool.manager._policy.get(key(0))
+    assert chunk is not None and not chunk.ever_used  # the commit is not a use
+    scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None], commit_call_id=committed.call_id))
+    barrier(scheduler)
+    assert chunk.ever_used
 
 
 def test_an_engine_that_leaves_releases_its_pins_and_writes(tier, engine):
@@ -143,7 +187,7 @@ def test_an_engine_that_leaves_releases_its_pins_and_writes(tier, engine):
     b = engine("engine-b")
     store(a, "r1", [0])
     assert commit(a, "r2", [0])
-    a.call(PrepareStore, req_id="r3", keys=[key(1)], positions=[None])
+    a.call(PrepareStore, req_id="r3", keys=[key(1)], positions=[None], trigger="on_compute")
 
     a.send(Leave())
     assert isinstance(a.call(Lookup, req_id="r4", key=key(0)), UnknownClient)
@@ -158,7 +202,7 @@ def test_notices_from_a_process_that_has_not_attached_are_dropped(tier, engine, 
     store(scheduler, "r1", [0])
     assert commit(scheduler, "r2", [0])
     stranger = engine_process()
-    stranger.send(ReleaseHits(hits=[(key(0), 1)]))
+    stranger.send(Release(call_id=1))
     assert isinstance(stranger.call(Lookup, req_id="r3", key=key(0)), UnknownClient)
     assert read_stats(tier, scheduler)["client_pins"] == 1
 
