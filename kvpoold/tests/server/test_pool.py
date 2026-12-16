@@ -15,7 +15,7 @@
 """The records: vLLM's CPUOffloadingManager shared by several clients, and the
 clients' pins and writes on it."""
 
-from collections import Counter
+import itertools
 
 import pytest
 from vllm.v1.kv_offload.base import LookupResult, ReqContext, StoreTrigger
@@ -41,21 +41,57 @@ def add_client(pool: Pool, client_id: str) -> ClientContext:
     return pool.attach_client(client_id)
 
 
+def lookup(pool: Pool, client: ClientContext, req_id: str, i: int) -> LookupResult:
+    return pool.lookup(client, req_id, key(i))
+
+
+_call_ids = itertools.count(1)
+"""The call ids of the ``PrepareStore`` and ``CommitHits`` requests the tests send."""
+_commit_call_ids: dict[tuple[str, str], int] = {}
+"""Each request's latest commit, by client and request: its call id."""
+
+
+def store_call(pool: Pool, client: ClientContext, req_id: str, ids: list[int], *, drain: bool = False):
+    """Send a ``PrepareStore`` for the keys with a call id of its own."""
+    return pool.prepare_store(
+        client,
+        req_id,
+        [key(i) for i in ids],
+        [position(i) for i in ids],
+        store_call_id=next(_call_ids),
+        drain=drain,
+    )
+
+
 def store(pool: Pool, client: ClientContext, req_id: str, ids: list[int]):
     """Store the keys and complete the store; return the keys stored, their chunk
     ids and the keys to offer again."""
-    result = pool.prepare_store(client, req_id, [key(i) for i in ids], [position(i) for i in ids])
+    result = store_call(pool, client, req_id, ids)
     assert result is not None
     pool.complete_store(client, result[0], success=True)
     return result
 
 
-def lookup(pool: Pool, client: ClientContext, req_id: str, i: int) -> LookupResult:
-    return pool.lookup(client, req_id, key(i))
-
-
 def commit(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> list[int] | None:
-    return pool.commit_hits(client, req_id, [key(i) for i in ids])
+    """Commit the request to the keys, as a ``CommitHits`` with a call id of its own."""
+    commit_call_id = _commit_call_ids[client.client_id, req_id] = next(_call_ids)
+    return pool.commit_hits(client, req_id, [key(i) for i in ids], commit_call_id=commit_call_id)
+
+
+def load(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> bool:
+    """Load the keys from the request's latest commit, if it has one."""
+    return pool.prepare_load(
+        client,
+        req_id,
+        [key(i) for i in ids],
+        [position(i) for i in ids],
+        commit_call_id=_commit_call_ids.get((client.client_id, req_id), 0),
+    )
+
+
+def release(pool: Pool, client: ClientContext, req_id: str) -> None:
+    """Release the request's latest commit."""
+    pool.release(client, _commit_call_ids[client.client_id, req_id])
 
 
 @pytest.fixture
@@ -80,7 +116,7 @@ def test_a_lookup_pins_nothing(pool, a):
     store(pool, a, "r1", [0])
     assert lookup(pool, a, "r2", 0) is LookupResult.HIT
     assert lookup(pool, a, "r2", 1) is LookupResult.MISS
-    assert pool.prepare_store(a, "r1", [key(2)], [position(2)]) is not None
+    assert store_call(pool, a, "r1", [2]) is not None
     assert lookup(pool, a, "r3", 2) is LookupResult.HIT_PENDING
     assert a.pins == {}
     assert stats(pool, a)["num_pinned_chunks"] == 0
@@ -99,7 +135,7 @@ def test_a_commit_pins_every_key_for_the_client(pool, a):
 def test_a_commit_with_a_key_that_is_not_readable_pins_nothing(pool, a, unreadable):
     store(pool, a, "r1", [0])
     if unreadable == "pending":
-        assert pool.prepare_store(a, "r1", [key(1)], [position(1)]) is not None
+        assert store_call(pool, a, "r1", [1]) is not None
     assert not commit(pool, a, "r2", 0, 1)
     assert a.pins == {}
     assert stats(pool, a)["num_pinned_chunks"] == 0
@@ -114,7 +150,7 @@ def test_an_empty_commit_pins_nothing(pool, a):
 def test_the_commit_pin_carries_the_load_until_complete_load(pool, a):
     _, chunk_ids, _ = store(pool, a, "r1", [0, 1])
     assert commit(pool, a, "r2", 0, 1) == chunk_ids
-    assert pool.prepare_load(a, "r2", [key(0), key(1)], [position(0), position(1)])
+    assert load(pool, a, "r2", 0, 1)
     assert a.pins == {key(0): 1, key(1): 1}
     assert stats(pool, a)["num_pinned_chunks"] == 2
     check(pool)
@@ -129,7 +165,7 @@ def test_a_load_keeps_another_clients_pin(pool, a, b):
     store(pool, a, "r1", [0])
     commit(pool, a, "r2", 0)
     commit(pool, b, "r3", 0)
-    pool.prepare_load(a, "r2", [key(0)], [position(0)])
+    load(pool, a, "r2", 0)
     assert (a.pins, b.pins) == ({key(0): 1}, {key(0): 1})
     check(pool)
 
@@ -141,33 +177,51 @@ def test_a_load_keeps_another_clients_pin(pool, a, b):
 def test_a_load_needs_a_commit_pin_for_each_time_it_names_a_key(pool, a):
     store(pool, a, "r1", [0])
     commit(pool, a, "r2", 0)
-    assert not pool.prepare_load(a, "r2", [key(0), key(0)], [position(0), position(0)])
+    assert not load(pool, a, "r2", 0, 0)
     assert a.pins == {key(0): 1}
     check(pool)
 
 
-def test_a_load_of_a_key_the_client_has_not_pinned_is_refused(pool, a, b):
-    store(pool, a, "r1", [0])
+def test_a_load_of_a_key_its_commit_did_not_pin_is_refused(pool, a, b):
+    store(pool, a, "r1", [0, 1])
     lookup(pool, a, "r2", 0)  # a lookup is not a commit
-    assert not pool.prepare_load(a, "r2", [key(0)], [position(0)])
+    assert not load(pool, a, "r2", 0)
     # Another client's pin on the key is not this client's.
     commit(pool, b, "r3", 0)
-    assert not pool.prepare_load(a, "r2", [key(0)], [position(0)])
+    assert not load(pool, a, "r2", 0)
+    # Nor is the client's pin from another request's commit.
+    commit(pool, a, "r4", 0)
+    commit(pool, a, "r2", 1)
+    assert not load(pool, a, "r2", 0)
     check(pool)
 
 
-def test_release_hits_releases_that_many_pins(pool, a):
+def test_releasing_a_commit_releases_its_own_pins(pool, a):
     store(pool, a, "r1", [0])
     commit(pool, a, "r2", 0)
     commit(pool, a, "r3", 0)
     assert a.pins[key(0)] == 2
 
-    pool.release_hits(a, [(key(0), 1)])
+    release(pool, a, "r2")
     assert a.pins[key(0)] == 1
     check(pool)
 
-    # Releasing more than the client holds releases what it holds.
-    pool.release_hits(a, [(key(0), 5)])
+    # A commit released already has nothing left to release.
+    release(pool, a, "r2")
+    assert a.pins[key(0)] == 1
+    release(pool, a, "r3")
+    assert a.pins == {}
+    check(pool)
+
+
+def test_releasing_a_commit_keeps_the_pins_its_load_took(pool, a):
+    store(pool, a, "r1", [0, 1])
+    commit(pool, a, "r2", 0, 1)
+    assert load(pool, a, "r2", 0)
+
+    release(pool, a, "r2")
+    assert a.pins == {key(0): 1}
+    pool.complete_load(a, [key(0)])
     assert a.pins == {}
     check(pool)
 
@@ -176,7 +230,7 @@ def test_a_pin_is_held_until_the_client_releases_it(pool, a):
     store(pool, a, "r1", [0])
     commit(pool, a, "r2", 0)
     store(pool, a, "r3", [1, 2, 3])
-    assert pool.prepare_store(a, "r4", [key(4)], [position(4)]) is not None  # evicts 1, 2 or 3
+    assert store_call(pool, a, "r4", [4]) is not None  # evicts 1, 2 or 3
     assert lookup(pool, a, "r5", 0) is LookupResult.HIT
     check(pool)
 
@@ -185,25 +239,25 @@ def test_a_pin_is_held_until_the_client_releases_it(pool, a):
 
 
 def test_a_successful_store_makes_its_keys_evictable(pool, a):
-    result = pool.prepare_store(a, "r1", [key(0), key(1)], [position(0), position(1)])
+    result = store_call(pool, a, "r1", [0, 1])
     assert result is not None
     keys_to_store, chunk_ids, keys_to_retry = result
     assert keys_to_retry == []
     assert keys_to_store == [key(0), key(1)]
     assert sorted(chunk_ids) == [0, 1]
-    assert a.writes == {key(0), key(1)}
+    assert set(a.writes) == {key(0), key(1)}
     assert stats(pool, a)["num_write_pending_chunks"] == 2
     check(pool)
 
     pool.complete_store(a, [key(0), key(1)], success=True)
-    assert a.writes == set()
+    assert set(a.writes) == set()
     assert stats(pool, a)["num_evictable_chunks"] == 2
     assert lookup(pool, a, "r2", 0) is LookupResult.HIT
     check(pool)
 
 
 def test_a_failed_store_frees_its_chunks(pool, a):
-    pool.prepare_store(a, "r1", [key(0)], [position(0)])
+    store_call(pool, a, "r1", [0])
     pool.complete_store(a, [key(0)], success=False)
     assert lookup(pool, a, "r2", 0) is LookupResult.MISS
     assert stats(pool, a)["num_free_chunks"] == 4
@@ -218,7 +272,7 @@ def test_a_repeated_completion_changes_nothing(pool, a):
 
 
 def test_a_client_cannot_complete_another_clients_write(pool, a, b):
-    pool.prepare_store(a, "r1", [key(0)], [position(0)])
+    store_call(pool, a, "r1", [0])
     pool.complete_store(b, [key(0)], success=False)
     assert key(0) in a.writes
     assert lookup(pool, b, "r2", 0) is LookupResult.HIT_PENDING
@@ -227,7 +281,7 @@ def test_a_client_cannot_complete_another_clients_write(pool, a, b):
 
 def test_a_key_already_in_the_pool_is_not_handed_out_again(pool, a, b):
     store(pool, a, "r1", [0])
-    result = pool.prepare_store(b, "r2", [key(0)], [position(0)])
+    result = store_call(pool, b, "r2", [0])
     assert result is not None
     assert result[0] == []
     # A completion for it is not among the client's writes.
@@ -237,8 +291,8 @@ def test_a_key_already_in_the_pool_is_not_handed_out_again(pool, a, b):
 
 
 def test_a_key_being_written_is_not_handed_out_to_another_client(pool, a, b):
-    pool.prepare_store(a, "r1", [key(0)], [position(0)])
-    result = pool.prepare_store(b, "r2", [key(0)], [position(0)])
+    store_call(pool, a, "r1", [0])
+    result = store_call(pool, b, "r2", [0])
     assert result is not None
     assert result[0] == []
 
@@ -246,20 +300,77 @@ def test_a_key_being_written_is_not_handed_out_to_another_client(pool, a, b):
 def test_no_chunks_while_every_chunk_is_held(pool, a):
     store(pool, a, "r1", [0, 1, 2, 3])
     assert commit(pool, a, "r2", 0, 1, 2, 3)
-    assert pool.prepare_store(a, "r3", [key(4)], [position(4)]) == ([], [], [key(4)])
-    assert a.writes == set()
+    assert store_call(pool, a, "r3", [4]) == ([], [], [key(4)])
+    assert set(a.writes) == set()
     check(pool)
 
 
 def test_an_offer_that_does_not_fit_stores_its_first_keys_and_retries_the_rest(pool, a):
     ids = [4, 5, 6, 7, 8, 9]
-    result = pool.prepare_store(a, "r1", [key(i) for i in ids], [position(i) for i in ids])
+    result = store_call(pool, a, "r1", ids)
     assert result is not None
     keys_to_store, chunk_ids, keys_to_retry = result
     assert keys_to_store == [key(i) for i in (4, 5, 6, 7)]
     assert len(chunk_ids) == 4
     assert keys_to_retry == [key(8), key(9)]
-    assert a.writes == set(keys_to_store)
+    assert set(a.writes) == set(keys_to_store)
+    check(pool)
+
+
+def reserve(pool: Pool, client: ClientContext, req_id: str, ids: list[int], *, store_call_id: int) -> None:
+    """Reserve a store the caller releases by its call id, and leave it pending."""
+    result = pool.prepare_store(
+        client, req_id, [key(i) for i in ids], [position(i) for i in ids], store_call_id=store_call_id
+    )
+    assert result is not None and result[0] == [key(i) for i in ids]
+
+
+def test_releasing_a_store_frees_only_its_own_reservation(pool, a):
+    reserve(pool, a, "r1", [0, 1], store_call_id=7)
+    reserve(pool, a, "r2", [2], store_call_id=8)
+
+    pool.release(a, 7)
+
+    assert a.writes == {key(2): 8}
+    assert [lookup(pool, a, "r3", i) for i in (0, 1, 2)] == [
+        LookupResult.MISS,
+        LookupResult.MISS,
+        LookupResult.HIT_PENDING,
+    ]
+    assert stats(pool, a)["num_free_chunks"] == 3
+    check(pool)
+
+
+def test_releasing_a_store_keeps_the_keys_it_already_completed(pool, a):
+    reserve(pool, a, "r1", [0, 1], store_call_id=7)
+    pool.complete_store(a, [key(0)], success=True)
+
+    pool.release(a, 7)
+
+    assert a.writes == {}
+    assert [lookup(pool, a, "r2", i) for i in (0, 1)] == [LookupResult.HIT, LookupResult.MISS]
+    check(pool)
+
+
+def test_releasing_an_unknown_store_changes_nothing(pool, a):
+    reserve(pool, a, "r1", [0], store_call_id=7)
+    pool.release(a, 99)
+    assert a.writes == {key(0): 7}
+    check(pool)
+
+
+@pytest.mark.parametrize("drain", [False, True])
+def test_a_drain_does_not_evict_its_own_requests_chunks(pool, a, drain):
+    store(pool, a, "r1", [0, 1])
+    ids = [2, 3, 4, 5]
+    result = store_call(pool, a, "r1", ids, drain=drain)
+    assert result is not None
+    keys_to_store, _, keys_to_retry = result
+    if drain:
+        # The request's stored prefix stays, so only the free chunks take the offer.
+        assert (keys_to_store, keys_to_retry) == ([key(2), key(3)], [key(4), key(5)])
+    else:
+        assert (keys_to_store, keys_to_retry) == ([key(i) for i in ids], [])
     check(pool)
 
 
@@ -267,7 +378,7 @@ def test_an_offer_that_does_not_fit_evicts_every_idle_chunk_of_every_client(pool
     store(pool, b, "r1", [0, 1, 2, 3])
     commit(pool, b, "r2", 0)  # pinned, so not evictable
     ids = [4, 5, 6, 7]
-    result = pool.prepare_store(a, "r3", [key(i) for i in ids], [position(i) for i in ids])
+    result = store_call(pool, a, "r3", ids)
     assert result is not None
     keys_to_store, _, keys_to_retry = result
     assert keys_to_store == [key(4), key(5), key(6)]
@@ -298,7 +409,7 @@ def test_a_commit_records_no_demand(pool, a):
 def test_a_load_records_the_demand(pool, a):
     store(pool, a, "r1", [0])
     assert commit(pool, a, "r2", 0)
-    assert pool.prepare_load(a, "r2", [key(0)], [position(0)])
+    assert load(pool, a, "r2", 0)
     chunk = pool.manager._policy.get(key(0))
     assert chunk is not None and chunk.ever_used
 
@@ -315,7 +426,7 @@ def test_eviction_is_shared_across_clients(pool, a, b):
     store(pool, a, "r1", [0, 1])
     store(pool, b, "r2", [2, 3])
     # Three chunks are needed: the oldest, both a's, and one of b's.
-    result = pool.prepare_store(a, "r3", [key(4), key(5), key(6)], [None, None, None])
+    result = store_call(pool, a, "r3", [4, 5, 6])
     assert result is not None
     assert [lookup(pool, a, "r4", i) for i in (0, 1)] == [LookupResult.MISS, LookupResult.MISS]
     assert [lookup(pool, b, "r5", i) for i in (2, 3)].count(LookupResult.HIT) == 1
@@ -345,8 +456,8 @@ def test_a_client_that_leaves_releases_everything(pool, a, b):
     store(pool, a, "r1", [0, 1])
     commit(pool, a, "r2", 0)
     commit(pool, a, "r4", 1)
-    pool.prepare_load(a, "r4", [key(1)], [position(1)])
-    pool.prepare_store(a, "r3", [key(2)], [position(2)])
+    load(pool, a, "r4", 1)
+    store_call(pool, a, "r3", [2])
 
     pool.detach_client(a.client_id)
     assert list(pool.clients) == ["engine-b"]
@@ -379,16 +490,18 @@ class _Vanilla:
 
     def __init__(self, num_chunks: int, cache_policy: str) -> None:
         self.manager = CPUOffloadingManager(num_chunks, cache_policy=cache_policy)
-        self.requests: dict[str, ReqContext] = {}
+        self.positions: dict[str, dict[bytes, int]] = {}
+        """Each request's key positions, which the connector puts in the context
+        it makes for every call."""
         self.last_stored: list[bytes] = []
 
-    def _context(self, req_id: str) -> ReqContext:
-        return self.requests.setdefault(req_id, ReqContext(req_id=req_id))
+    def _context(self, req_id: str, ids=()) -> ReqContext:
+        positions = self.positions.setdefault(req_id, {})
+        positions.update((key(i), position(i)) for i in ids)
+        return ReqContext(req_id=req_id, _offload_key_positions=positions)
 
     def lookup(self, req_id, i):
-        context = self._context(req_id)
-        context.set_offload_key_position(key(i), position(i))
-        return self.manager.lookup(key(i), context)
+        return self.manager.lookup(key(i), self._context(req_id, [i]))
 
     def commit(self, req_id, ids):
         return self.manager.commit_hits([key(i) for i in ids], self._context(req_id)) is not None
@@ -403,10 +516,9 @@ class _Vanilla:
         pass
 
     def store(self, req_id, ids):
-        context = self._context(req_id)
-        for i in ids:
-            context.set_offload_key_position(key(i), position(i))
-        output = self.manager.prepare_store([key(i) for i in ids], context, trigger=StoreTrigger.ON_COMPUTE)
+        output = self.manager.prepare_store(
+            [key(i) for i in ids], self._context(req_id, ids), trigger=StoreTrigger.ON_COMPUTE
+        )
         if output is None:
             return None
         self.last_stored = list(output.keys_to_store)
@@ -418,7 +530,8 @@ class _Vanilla:
         )
 
     def finish(self, req_id):
-        self.manager.on_request_finished(self.requests.pop(req_id))
+        self.manager.on_request_finished(self._context(req_id))
+        del self.positions[req_id]
 
 
 class _Shared:
@@ -428,7 +541,9 @@ class _Shared:
     def __init__(self, num_chunks: int, cache_policy: str) -> None:
         self.pool = make_pool(num_chunks, cache_policy)
         self.client = add_client(self.pool, "engine-a")
-        self.step_commits: Counter[bytes] = Counter()
+        self.step_commits: list[int] = []
+        """The call ids of the step's commits."""
+        self.commit_call_ids: dict[str, int] = {}
         self.chunk_ids: dict[int, int] = {}
         self.last_stored: list[bytes] = []
 
@@ -436,28 +551,36 @@ class _Shared:
         return self.pool.lookup(self.client, req_id, key(i))
 
     def commit(self, req_id, ids):
-        chunk_ids = self.pool.commit_hits(self.client, req_id, [key(i) for i in ids])
+        commit_call_id = next(_call_ids)
+        chunk_ids = self.pool.commit_hits(self.client, req_id, [key(i) for i in ids], commit_call_id=commit_call_id)
         if chunk_ids is None:
             return False
         self.chunk_ids.update(zip(ids, chunk_ids, strict=True))
-        self.step_commits.update(key(i) for i in ids)
+        self.commit_call_ids[req_id] = commit_call_id
+        self.step_commits.append(commit_call_id)
         return True
 
     def load(self, req_id, ids):
         """The chunk ids the commit returned, as the client hands them to the engine."""
-        self.step_commits.subtract(key(i) for i in ids)
-        assert self.pool.prepare_load(self.client, req_id, [key(i) for i in ids], [position(i) for i in ids])
+        assert self.pool.prepare_load(
+            self.client,
+            req_id,
+            [key(i) for i in ids],
+            [position(i) for i in ids],
+            commit_call_id=self.commit_call_ids[req_id],
+        )
         return [self.chunk_ids[i] for i in ids]
 
     def complete_load(self, req_id, ids):
         self.pool.complete_load(self.client, [key(i) for i in ids])
 
     def end_step(self):
-        self.pool.release_hits(self.client, [(k, n) for k, n in self.step_commits.items() if n > 0])
+        for commit_call_id in self.step_commits:
+            self.pool.release(self.client, commit_call_id)
         self.step_commits.clear()
 
     def store(self, req_id, ids):
-        result = self.pool.prepare_store(self.client, req_id, [key(i) for i in ids], [position(i) for i in ids])
+        result = store_call(self.pool, self.client, req_id, ids)
         if result is None:
             return None
         self.last_stored = result[0]

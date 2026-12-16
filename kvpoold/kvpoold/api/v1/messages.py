@@ -78,8 +78,10 @@ class Lookup(_Call):
 
 class CommitHits(_Call):
     """Engine's ``commit_hits``: every key the request's load will read. Either every
-    key is readable and pinned for the request, or none is pinned. No access is
-    recorded until the request loads the keys."""
+    key is readable and pinned for the request, or none is pinned. The pins are
+    recorded under the request's ``call_id``, which ``PrepareLoad`` and
+    ``Release`` name. No access is recorded until the request loads the
+    keys."""
 
     req_id: str
     keys: list[OffloadKey]
@@ -90,22 +92,27 @@ class PrepareStore(_Call):
     keys: list[OffloadKey]
     positions: list[int | None]
     """As in ``PrepareLoad``."""
+    drain: bool = False
+    """Engine's ``drain``: the store continues a finished request's tail, so the
+    pool does not evict the request's own chunks to make room for it."""
 
 
 # --- Notices, from engine processes ----------------------------------------
 
 
 class PrepareLoad(_Message):
-    """Engine's ``prepare_load``: the keys the request loads now, which it committed
-    in this step. The load reads the chunk ids that ``Committed`` returned, so the
-    server sends nothing back; it records the load as a use of the keys. Each
-    key's pin from its commit carries the load."""
+    """Engine's ``prepare_load``: the keys the request loads now, from its commit.
+    The load reads the chunk ids that ``Committed`` returned, so the server sends
+    nothing back; it records the load as a use of the keys. The commit's pin on
+    each key carries the load, until the load's entry in ``CompleteTransfers``."""
 
     req_id: str
     keys: list[OffloadKey]
     positions: list[int | None]
     """Each key's end-token position, from the request's context in the engine; None
     when it has none. The engine's cache policies order a request's keys by it."""
+    commit_call_id: int
+    """The call id of the ``CommitHits`` whose pins the load reads."""
 
 
 class CompletedTransfer(msgspec.Struct, kw_only=True, frozen=True, array_like=True):
@@ -133,13 +140,14 @@ class RequestFinished(_Message):
     req_id: str
 
 
-class ReleaseHits(_Message):
-    """Committed hits that will not be loaded: at the end of a step, the step's
-    committed keys that were not loaded, and at once, the keys of a commit the
-    engine dropped."""
+class Release(_Message):
+    """Free what the server holds for one of the engine's calls: the pins of a
+    ``CommitHits`` that no load took, or the chunks a ``PrepareStore`` reserved
+    that were not copied into. The call is named by its id, so it may be released
+    before its reply arrives. A call the server holds nothing for is ignored."""
 
-    hits: list[tuple[OffloadKey, int]]
-    """(key, count): a key committed by several requests is released once per commit."""
+    call_id: int
+    """The call id of the ``CommitHits`` or ``PrepareStore``."""
 
 
 class Leave(_Message):
@@ -208,7 +216,7 @@ class UnknownClient(_Call):
 Request = Attach | Lookup | CommitHits | PrepareStore
 """Every message that gets a reply."""
 
-Notice = PrepareLoad | CompleteTransfers | RequestFinished | ReleaseHits | Leave
+Notice = PrepareLoad | CompleteTransfers | RequestFinished | Release | Leave
 """Every message that gets no reply."""
 
 ToServer = Request | Notice

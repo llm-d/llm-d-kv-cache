@@ -14,7 +14,7 @@
 
 """An engine process's side of the protocol with the pool server, independent of the engine."""
 
-from kvpoold.client.client import KVPooldClient
+from kvpoold.client.client import KVPooldClient, StorePlan
 from kvpoold.client.session import Session
 
-__all__ = ["KVPooldClient", "Session"]
+__all__ = ["KVPooldClient", "Session", "StorePlan"]

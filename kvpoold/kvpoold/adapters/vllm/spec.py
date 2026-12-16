@@ -39,9 +39,9 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
-from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.cpu.shared_offload_region import REGION_SEGMENTS, SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 from kvpoold.api.v1 import ShmFileRegion
@@ -50,6 +50,8 @@ from kvpoold.client.client import DEFAULT_ATTACH_TIMEOUT_MS, DEFAULT_CALL_TIMEOU
 
 
 class KVPooldOffloadingSpec(CPUOffloadingSpec):
+    # The spec validates the canonical layout below, so vLLM accepts it with one.
+    supports_canonical_layout = True
     # CPUOffloadingSpec does not validate the canonical layout, and
     # TieringOffloadingSpec's check reads only self.config, so it runs as is on
     # this spec. It records self.all_layers_portable.
@@ -105,6 +107,7 @@ class KVPooldOffloadingSpec(CPUOffloadingSpec):
                 num_cpu_chunks=descriptor.num_chunks,
                 mmap_region=region,
                 canonical_layout=self.config.canonical_layout,
+                runtime=self._runtime,
             )
         except Exception:
             region.cleanup()
@@ -134,6 +137,9 @@ class KVPooldOffloadingSpec(CPUOffloadingSpec):
                 num_segments=REGION_SEGMENTS,
                 mmap_path=descriptor.segments[0][0],
                 populate=False,  # the server has pre-faulted every page
+                # The device runtime pins the mapping for the GPU's copies, and
+                # unpins it at cleanup.
+                registrar=self._runtime,
             )
         except Exception as e:
             warn_without_pool(f"the region could not be mapped: {e}")
@@ -176,4 +182,8 @@ class DisabledWorker(OffloadingWorker):
     def wait(self, job_ids: set[int]) -> None:
         # Nothing is ever in flight. As with vLLM's own worker, the jobs waited
         # for are still reported by get_finished().
+        pass
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        # Nothing is ever copied, so the compute work has nothing to wait for.
         pass

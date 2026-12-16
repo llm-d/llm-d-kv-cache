@@ -52,7 +52,7 @@ from kvpoold.api.v1 import (
     PrepareLoad,
     PrepareStore,
     Refused,
-    ReleaseHits,
+    Release,
     Request,
     RequestFinished,
     ShmFileRegion,
@@ -183,15 +183,25 @@ class KVPooldServer:
                 result = pool.lookup(client, message.req_id, message.key)
                 return LookupOk(call_id=message.call_id, result=result.name.lower())
             case CommitHits():
-                chunk_ids = pool.commit_hits(client, message.req_id, message.keys)
+                chunk_ids = pool.commit_hits(client, message.req_id, message.keys, commit_call_id=message.call_id)
                 if chunk_ids is None:
                     return NotCommitted(call_id=message.call_id)
                 return Committed(call_id=message.call_id, chunk_ids=chunk_ids)
             case PrepareLoad():
-                if not pool.prepare_load(client, message.req_id, message.keys, message.positions):
-                    logger.warning("%s loaded keys it did not commit; the load was not recorded", client.client_id)
+                loaded = pool.prepare_load(
+                    client, message.req_id, message.keys, message.positions, commit_call_id=message.commit_call_id
+                )
+                if not loaded:
+                    logger.warning("%s loaded keys its commit did not pin; the load was not recorded", client.client_id)
             case PrepareStore():
-                stored = pool.prepare_store(client, message.req_id, message.keys, message.positions)
+                stored = pool.prepare_store(
+                    client,
+                    message.req_id,
+                    message.keys,
+                    message.positions,
+                    store_call_id=message.call_id,
+                    drain=message.drain,
+                )
                 if stored is None:
                     return NoSpace(call_id=message.call_id)
                 keys_to_store, chunk_ids, keys_to_retry = stored
@@ -210,8 +220,8 @@ class KVPooldServer:
                         pool.complete_load(client, transfer.keys)
             case RequestFinished():
                 pool.request_finished(client, message.req_id)
-            case ReleaseHits():
-                pool.release_hits(client, message.hits)
+            case Release():
+                pool.release(client, message.call_id)
             case Leave():
                 self._forget_identity(client.client_id)
                 pool.detach_client(client.client_id)
