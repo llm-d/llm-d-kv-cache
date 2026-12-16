@@ -22,7 +22,8 @@ from vllm.v1.kv_offload.base import LookupResult, ReqContext, StoreTrigger
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 
-from kvpoold.server.clients import ClientContext
+from kvpoold.api.v1 import StoreTrigger as APIStoreTrigger
+from kvpoold.server.clients import ClientContext, Write
 from kvpoold.server.pool import Pool
 
 from .fake_engine import key
@@ -51,7 +52,15 @@ _commit_call_ids: dict[tuple[str, str], int] = {}
 """Each request's latest commit, by client and request: its call id."""
 
 
-def store_call(pool: Pool, client: ClientContext, req_id: str, ids: list[int], *, drain: bool = False):
+def store_call(
+    pool: Pool,
+    client: ClientContext,
+    req_id: str,
+    ids: list[int],
+    *,
+    trigger: APIStoreTrigger = "on_compute",
+    drain: bool = False,
+):
     """Send a ``PrepareStore`` for the keys with a call id of its own."""
     return pool.prepare_store(
         client,
@@ -59,6 +68,7 @@ def store_call(pool: Pool, client: ClientContext, req_id: str, ids: list[int], *
         [key(i) for i in ids],
         [position(i) for i in ids],
         store_call_id=next(_call_ids),
+        trigger=trigger,
         drain=drain,
     )
 
@@ -317,10 +327,23 @@ def test_an_offer_that_does_not_fit_stores_its_first_keys_and_retries_the_rest(p
     check(pool)
 
 
-def reserve(pool: Pool, client: ClientContext, req_id: str, ids: list[int], *, store_call_id: int) -> None:
+def reserve(
+    pool: Pool,
+    client: ClientContext,
+    req_id: str,
+    ids: list[int],
+    *,
+    store_call_id: int,
+    trigger: APIStoreTrigger = "on_compute",
+) -> None:
     """Reserve a store the caller releases by its call id, and leave it pending."""
     result = pool.prepare_store(
-        client, req_id, [key(i) for i in ids], [position(i) for i in ids], store_call_id=store_call_id
+        client,
+        req_id,
+        [key(i) for i in ids],
+        [position(i) for i in ids],
+        store_call_id=store_call_id,
+        trigger=trigger,
     )
     assert result is not None and result[0] == [key(i) for i in ids]
 
@@ -331,7 +354,7 @@ def test_releasing_a_store_frees_only_its_own_reservation(pool, a):
 
     pool.release(a, 7)
 
-    assert a.writes == {key(2): 8}
+    assert a.writes == {key(2): Write(8, StoreTrigger.ON_COMPUTE)}
     assert [lookup(pool, a, "r3", i) for i in (0, 1, 2)] == [
         LookupResult.MISS,
         LookupResult.MISS,
@@ -355,7 +378,16 @@ def test_releasing_a_store_keeps_the_keys_it_already_completed(pool, a):
 def test_releasing_an_unknown_store_changes_nothing(pool, a):
     reserve(pool, a, "r1", [0], store_call_id=7)
     pool.release(a, 99)
-    assert a.writes == {key(0): 7}
+    assert a.writes == {key(0): Write(7, StoreTrigger.ON_COMPUTE)}
+    check(pool)
+
+
+def test_a_handoff_store_completes_under_its_own_trigger(pool, a):
+    reserve(pool, a, "r1", [0], store_call_id=7, trigger="on_handoff")
+    assert a.writes == {key(0): Write(7, StoreTrigger.ON_HANDOFF)}
+    pool.complete_store(a, [key(0)], success=True)
+    assert a.writes == {}
+    assert lookup(pool, a, "r2", 0) is LookupResult.HIT
     check(pool)
 
 

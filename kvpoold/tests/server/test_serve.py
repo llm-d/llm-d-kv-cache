@@ -70,7 +70,7 @@ def test_a_stored_key_is_a_hit_that_loads_from_its_chunk(tier, engine):
 
 def test_a_key_being_stored_is_a_pending_hit(engine):
     scheduler = engine()
-    scheduler.call(PrepareStore, req_id="r1", keys=[key(0)], positions=[None])
+    scheduler.call(PrepareStore, req_id="r1", keys=[key(0)], positions=[None], trigger="on_compute")
     assert lookup(scheduler, "r2", 0) == "hit_pending"
 
 
@@ -116,7 +116,7 @@ def test_engines_share_hits(engine):
 
 def test_a_released_store_frees_its_chunks(tier, engine):
     scheduler = engine()
-    reply = scheduler.call(PrepareStore, req_id="r1", keys=[key(0)], positions=[None])
+    reply = scheduler.call(PrepareStore, req_id="r1", keys=[key(0)], positions=[None], trigger="on_compute")
     assert isinstance(reply, StoreSpec)
     scheduler.send(Release(call_id=reply.call_id))
     values = read_stats(tier, scheduler)
@@ -129,7 +129,7 @@ def test_a_store_while_every_chunk_is_pinned_stores_nothing_and_retries_the_offe
     scheduler = engine()
     store(scheduler, "r1", list(range(POOL_CHUNKS)))
     assert commit(scheduler, "r2", list(range(POOL_CHUNKS)))
-    reply = scheduler.call(PrepareStore, req_id="r3", keys=[key(100)], positions=[None])
+    reply = scheduler.call(PrepareStore, req_id="r3", keys=[key(100)], positions=[None], trigger="on_compute")
     assert isinstance(reply, StoreSpec)
     assert (reply.keys_to_store, reply.chunk_ids, reply.keys_to_retry) == ([], [], [key(100)])
 
@@ -140,7 +140,7 @@ def test_one_notice_completes_loads_and_stores_in_order(tier, engine):
     committed = commit(scheduler, "r2", [0])
     assert committed is not None
     scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None], commit_call_id=committed.call_id))
-    scheduler.call(PrepareStore, req_id="r3", keys=[key(1), key(2)], positions=[None, None])
+    scheduler.call(PrepareStore, req_id="r3", keys=[key(1), key(2)], positions=[None, None], trigger="on_compute")
     assert read_stats(tier, scheduler)["client_writes"] == 2
 
     scheduler.send(
@@ -187,7 +187,7 @@ def test_an_engine_that_leaves_releases_its_pins_and_writes(tier, engine):
     b = engine("engine-b")
     store(a, "r1", [0])
     assert commit(a, "r2", [0])
-    a.call(PrepareStore, req_id="r3", keys=[key(1)], positions=[None])
+    a.call(PrepareStore, req_id="r3", keys=[key(1)], positions=[None], trigger="on_compute")
 
     a.send(Leave())
     assert isinstance(a.call(Lookup, req_id="r4", key=key(0)), UnknownClient)

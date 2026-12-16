@@ -61,8 +61,8 @@ TO_SERVER = [
     Attach(call_id=2, version=PROTOCOL_VERSION, client_id="engine-0", rank=None, kv_bytes_per_chunk=2 << 20),
     Attach(call_id=7, version=PROTOCOL_VERSION, client_id="engine-1", rank=0, kv_bytes_per_chunk=1),
     Lookup(call_id=3, req_id="req-1", key=KEY_A),
-    PrepareStore(call_id=5, req_id="req-2", keys=[KEY_A, KEY_B], positions=[16, None]),
-    PrepareStore(call_id=6, req_id="req-3", keys=[KEY_A], positions=[None], drain=True),
+    PrepareStore(call_id=5, req_id="req-2", keys=[KEY_A, KEY_B], positions=[16, None], trigger="on_compute"),
+    PrepareStore(call_id=6, req_id="req-3", keys=[KEY_A], positions=[None], trigger="on_handoff", drain=True),
     PrepareLoad(req_id="req-1", keys=[KEY_A, KEY_B], positions=[16, None], commit_call_id=4),
     CompleteTransfers(transfers=[]),
     CompleteTransfers(

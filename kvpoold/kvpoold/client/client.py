@@ -67,6 +67,7 @@ from kvpoold.api.v1 import (
     RequestFinished,
     ShmFileRegion,
     StoreSpec,
+    StoreTrigger,
     UnknownClient,
 )
 from kvpoold.client.session import Session
@@ -375,7 +376,7 @@ class KVPooldClient:
         keys: Sequence[OffloadKey],
         positions: Sequence[int | None],
         groups: Sequence[int],
-        *,
+        trigger: StoreTrigger,
         deferrable: bool = False,
         drain: bool = False,
     ) -> StorePlan | None:
@@ -385,6 +386,9 @@ class KVPooldClient:
 
         ``positions`` and ``groups`` give each key's end-token position and its KV
         cache group index, as the engine gives them.
+
+        ``trigger`` is why the engine stores the keys, which the server passes on to
+        its manager.
 
         ``deferrable``: the engine offers the keys again when told to retry, so the
         client does not wait. The first offer returns "retry every key", and a later
@@ -398,7 +402,7 @@ class KVPooldClient:
             return None
         keys, positions = list(keys), list(positions)
         if not deferrable:
-            return self._store_now(req_id, keys, positions, drain=drain)
+            return self._store_now(req_id, keys, positions, trigger, drain)
         candidates = {
             key: _Candidate(position, group) for key, position, group in zip(keys, positions, groups, strict=True)
         }
@@ -426,7 +430,9 @@ class KVPooldClient:
             # those keys' chunks again for it.
             self._drop_store(req_id)
         try:
-            submission = self._submit(PrepareStore, req_id=req_id, keys=keys, positions=positions, drain=drain)
+            submission = self._submit(
+                PrepareStore, req_id=req_id, keys=keys, positions=positions, trigger=trigger, drain=drain
+            )
         except _NotSent:
             self._detach()
             return None
@@ -434,11 +440,17 @@ class KVPooldClient:
         return _defer_all(keys)
 
     def _store_now(
-        self, req_id: str, keys: list[OffloadKey], positions: list[int | None], *, drain: bool
+        self, req_id: str, keys: list[OffloadKey], positions: list[int | None], trigger: StoreTrigger, drain: bool
     ) -> StorePlan | None:
         """Send the store, and wait for its reply."""
         reply = self._session.call(
-            PrepareStore, timeout_ms=self._call_timeout_ms, req_id=req_id, keys=keys, positions=positions, drain=drain
+            PrepareStore,
+            timeout_ms=self._call_timeout_ms,
+            req_id=req_id,
+            keys=keys,
+            positions=positions,
+            trigger=trigger,
+            drain=drain,
         )
         if reply is None or isinstance(reply, UnknownClient):
             self._detach()
@@ -454,7 +466,7 @@ class KVPooldClient:
     # --- Completions -------------------------------------------------------------
 
     def complete_transfers(self, transfers: Sequence[CompletedTransfer]) -> None:
-        """Tell the server which jobs the workers finished, in one notice. """
+        """Tell the server which jobs the workers finished, in one notice."""
         if transfers:
             self._session.notify(CompleteTransfers(transfers=list(transfers)))
 

@@ -38,6 +38,7 @@ from kvpoold.api.v1.messages import (
     Request,
     RequestFinished,
     StoreSpec,
+    StoreTrigger,
     ToServer,
     UnknownClient,
 )
@@ -69,6 +70,7 @@ __all__ = [
     "RequestFinished",
     "ShmFileRegion",
     "StoreSpec",
+    "StoreTrigger",
     "ToServer",
     "UnknownClient",
 ]

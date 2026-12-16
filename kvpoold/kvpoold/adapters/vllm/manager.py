@@ -46,6 +46,7 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingInfo
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from kvpoold.api.v1 import CompletedTransfer
+from kvpoold.api.v1 import StoreTrigger as APIStoreTrigger
 
 if TYPE_CHECKING:
     from kvpoold.adapters.vllm.spec import KVPooldOffloadingSpec
@@ -56,6 +57,12 @@ _LOOKUP_RESULTS = {
     "hit_pending": LookupResult.HIT_PENDING,
     "retry": LookupResult.RETRY,
 }
+
+_STORE_TRIGGERS: dict[StoreTrigger, APIStoreTrigger] = {
+    StoreTrigger.ON_COMPUTE: "on_compute",
+    StoreTrigger.ON_HANDOFF: "on_handoff",
+}
+"""Each of vLLM's triggers under the name the protocol sends."""
 
 
 class KVPooldOffloadingManager(OffloadingManager):
@@ -120,6 +127,7 @@ class KVPooldOffloadingManager(OffloadingManager):
             keys,
             positions,
             groups,
+            _STORE_TRIGGERS[trigger],
             deferrable=trigger is StoreTrigger.ON_COMPUTE,
             drain=drain,
         )

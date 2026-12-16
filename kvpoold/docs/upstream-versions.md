@@ -14,7 +14,7 @@ What kvpoold uses from vLLM:
 | `CPUOffloadingManager` | server | The pool's records, chunk allocation, eviction and cache policy, which it loads by name. |
 | `OffloadingManager`, `ReqContext`, `LookupResult`, `PrepareStoreOutput`, `CPULoadStoreSpec` | server, adapter | The manager interface the adapter implements and the server calls, and its types. vLLM makes a `ReqContext` for each call, so the server makes one for each manager call too, from the positions the client sent for the request. |
 | `StepEndContext`, `CompletedTransfer`, `StepResult` | adapter | `on_step_end`: the step's finished transfers, which the adapter sends to the server in one notice, and what it reports back. |
-| `StoreTrigger` | server, adapter | Required by vLLM's store calls. The server passes the same one to every store. |
+| `StoreTrigger` | server, adapter | Required by vLLM's store calls. The adapter names the engine's own trigger on the wire, and the server keeps it with each write so the store completes under it. vLLM requires one on every completion too, where it does not read it; the server passes `ON_COMPUTE`. |
 | `prepare_store(..., drain=...)` | server, adapter | Whether the store continues a finished request's tail. The adapter sends it, and the server passes it to the manager, which then does not evict the request's own chunks for it. |
 | `PrepareStoreOutput.keys_to_retry` | server, adapter | The keys of a store that did not fit, which the engine offers again. |
 | `get_offload_group_idx` | adapter | Each key's KV cache group, which the adapter passes to the client with the keys to store; the client compares them and never parses a key. |

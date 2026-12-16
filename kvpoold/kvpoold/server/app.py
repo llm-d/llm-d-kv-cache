@@ -200,6 +200,7 @@ class KVPooldServer:
                     message.keys,
                     message.positions,
                     store_call_id=message.call_id,
+                    trigger=message.trigger,
                     drain=message.drain,
                 )
                 if stored is None:
