@@ -440,7 +440,8 @@ def test_a_load_raises_when_the_client_has_detached(server, scheduler):
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
     assert scheduler.prepare_store("req-1", [KEY_B], [None], [0], "on_compute") is None  # the server lost the engine
     assert not scheduler.attached
-    with pytest.raises(RuntimeError, match="the load cannot go on"):
+    # Matched on the call it names, not the wording, which is prose.
+    with pytest.raises(RuntimeError, match="prepare_load"):
         scheduler.prepare_load("req-1", [KEY_A], [None])
 
 
