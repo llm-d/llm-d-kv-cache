@@ -67,8 +67,12 @@ class Session:
         """Whether a pool server is connected, waiting up to ``timeout_ms`` for one."""
         return bool(self._dealer.poll(timeout_ms, zmq.POLLOUT))
 
-    def call(self, request_type: type, timeout_ms: int, **fields: Any) -> FromServer | None:
-        """Send a request and return its reply, or None if none arrives within ``timeout_ms``.
+    def call(self, request_type: type, timeout_ms: int, **fields: Any) -> tuple[int, FromServer | None]:
+        """Send a request and return its call id and its reply, which is None if
+        none arrives within ``timeout_ms``.
+
+        The call id is the one the server records the call under, so a caller whose
+        reply did not arrive can ``Release`` what the server holds for it.
 
         Each request gets its own ``call_id``, so a late reply to an earlier
         request is dropped rather than taken for this one's. Replies to
@@ -76,9 +80,9 @@ class Session:
         """
         call_id = next(self._call_ids)
         if not self.connected(timeout_ms):
-            return None
+            return call_id, None
         if not self._send(request_type(call_id=call_id, **fields)):
-            return None
+            return call_id, None
         deadline = time.monotonic() + timeout_ms / 1000
         while (remaining_ms := int((deadline - time.monotonic()) * 1000)) > 0:
             if not self._dealer.poll(remaining_ms, zmq.POLLIN):
@@ -87,10 +91,10 @@ class Session:
             if reply is None:
                 continue
             if reply.call_id == call_id:
-                return reply
+                return call_id, reply
             self._keep(reply)
         self._sweep()
-        return None
+        return call_id, None
 
     def submit(self, request_type: type, timeout_ms: int, **fields: Any) -> int | None:
         """Send a request without waiting for its reply, and return its call id;

@@ -32,7 +32,9 @@ later step:
 
 A commit holds pins on the server, and a store holds the chunks it reserved.
 When the engine drops either, the client sends ``Release`` with its call id,
-even before its reply arrives.
+even before its reply arrives. A store that waits for its reply and does not
+get one may have reserved chunks all the same, so the client releases its call
+too before detaching.
 
 When the server does not answer or does not know this engine, the client
 detaches for good, and the engine serves without the pool.
@@ -243,7 +245,8 @@ class KVPooldClient:
         """Attach to the server, and return the pool's region, or None if the server
         refuses or does not answer. A GPU worker passes its rank; the engine's request
         connection passes None, and stays attached."""
-        reply = self._session.call(
+        # The call id is of no use here: a refused or unanswered attach holds nothing.
+        _, reply = self._session.call(
             Attach,
             timeout_ms=self._attach_timeout_ms,
             version=PROTOCOL_VERSION,
@@ -443,7 +446,7 @@ class KVPooldClient:
         self, req_id: str, keys: list[OffloadKey], positions: list[int | None], trigger: StoreTrigger, drain: bool
     ) -> StorePlan | None:
         """Send the store, and wait for its reply."""
-        reply = self._session.call(
+        call_id, reply = self._session.call(
             PrepareStore,
             timeout_ms=self._call_timeout_ms,
             req_id=req_id,
@@ -452,7 +455,13 @@ class KVPooldClient:
             trigger=trigger,
             drain=drain,
         )
-        if reply is None or isinstance(reply, UnknownClient):
+        if reply is None:
+            # The server may have reserved chunks for the store all the same: it
+            # records them under the call's id, so release them before detaching.
+            self._release(call_id, reply)
+            self._detach()
+            return None
+        if isinstance(reply, UnknownClient):
             self._detach()
             return None
         if isinstance(reply, StoreSpec):
@@ -531,19 +540,20 @@ class KVPooldClient:
         """Forget the request's commit, releasing the pins no load took."""
         commit = self._commits.pop(req_id, None)
         if commit is not None and commit.to_load:
-            self._release(commit.submission)
+            self._release(commit.submission.call_id, commit.submission.reply)
 
     def _drop_store(self, req_id: str) -> None:
         """Forget the request's pending store, releasing its reserved chunks."""
         store = self._stores.pop(req_id, None)
         if store is not None:
-            self._release(store.submission)
+            self._release(store.submission.call_id, store.submission.reply)
 
-    def _release(self, submission: _Submission) -> None:
-        """Send ``Release`` for the submission, unless its reply shows the server
-        holds nothing for it."""
-        if submission.reply is None or isinstance(submission.reply, Committed | StoreSpec):
-            self._session.notify(Release(call_id=submission.call_id))
+    def _release(self, call_id: int, reply: FromServer | None) -> None:
+        """Send ``Release`` for the call, unless its reply shows the server holds
+        nothing for it. A reply that did not arrive may hide a reservation, so a
+        missing one is released."""
+        if reply is None or isinstance(reply, Committed | StoreSpec):
+            self._session.notify(Release(call_id=call_id))
 
     def _detach(self) -> None:
         """Detach for good, logging it once. Drops all state without releasing it:

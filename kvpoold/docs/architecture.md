@@ -23,7 +23,7 @@ An engine that stops cleanly sends `Leave`, which releases its pins, fails its w
 
 ## Engines without the pool
 
-An engine whose request connection is refused or unanswered at attach, or whose later request gets no answer or `UnknownClient`, is detached for good: every lookup misses, every commit is refused and every store is skipped, so the engine serves without the pool. It still sends `Leave` at shutdown, which releases what a request that timed out took on the server anyway. If it is detached between a commit and its load, the engine stops with an error, because vLLM cannot fail a load at that point; a detach before the commit only makes the commit fail, and vLLM computes the tokens instead.
+An engine whose request connection is refused or unanswered at attach, or whose later request gets no answer or `UnknownClient`, is detached for good: every lookup misses, every commit is refused and every store is skipped, so the engine serves without the pool. It still sends `Leave` at shutdown, which releases what a request that timed out took on the server anyway, and a store that waited for a reply it never got releases its call before the detach, since the server may have reserved chunks for it. If it is detached between a commit and its load, the engine stops with an error, because vLLM cannot fail a load at that point; a detach before the commit only makes the commit fail, and vLLM computes the tokens instead.
 
 A GPU worker that the server refuses, or that cannot reach the server or map its region, accepts every copy and reports it failed. A failed store drops its chunks. A failed load finishes its request with an error under vLLM's default `kv_load_failure_policy="fail"`, and is recomputed under `"recompute"`.
 

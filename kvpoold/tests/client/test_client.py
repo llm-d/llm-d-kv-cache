@@ -490,6 +490,20 @@ def test_a_store_without_space_is_skipped(server, scheduler):
     assert scheduler.attached
 
 
+def test_a_store_that_times_out_releases_its_call_before_detaching(server, make_client):
+    # The server may have reserved chunks for the store all the same, and it holds
+    # them under the call's id: the release frees them.
+    client = make_client(call_timeout_ms=20)
+    assert client.attach(rank=None) == REGION
+    server.handler = lambda m: None if isinstance(m, PrepareStore) else serve_everything(m)
+
+    assert client.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
+    assert not client.attached
+    [store] = server.of_type(PrepareStore)
+    [release] = server.of_type(Release)
+    assert release.call_id == store.call_id
+
+
 def test_a_detached_client_skips_every_store(server, make_client):
     client = make_client()
     assert client.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
@@ -504,7 +518,7 @@ def chunk(n: int, group: int = 0) -> OffloadKey:
 
 def roundtrip(client: KVPooldClient) -> None:
     """Return once the server has answered everything the client sent before."""
-    assert client._session.call(Lookup, timeout_ms=2000, req_id="barrier", key=KEY_A) is not None
+    assert client._session.call(Lookup, timeout_ms=2000, req_id="barrier", key=KEY_A)[1] is not None
 
 
 def store_spec(stored: int, retried: int = 0):

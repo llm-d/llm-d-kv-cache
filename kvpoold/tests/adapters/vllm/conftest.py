@@ -122,7 +122,7 @@ def read_stats(running_tier):
 def barrier(manager: KVPooldOffloadingManager) -> None:
     """Return once the server has handled everything the manager sent before: a
     request on the manager's socket, and its reply. A lookup reads and pins nothing."""
-    assert manager.client._session.call(Lookup, timeout_ms=5000, req_id="barrier", key=BARRIER_KEY) is not None
+    assert manager.client._session.call(Lookup, timeout_ms=5000, req_id="barrier", key=BARRIER_KEY)[1] is not None
 
 
 @pytest.fixture
