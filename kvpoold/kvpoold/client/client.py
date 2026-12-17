@@ -39,7 +39,6 @@ detaches for good, and the engine serves without the pool.
 """
 
 import logging
-from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -119,8 +118,9 @@ class _Commit:
     """Its ``CommitHits``."""
     keys: list[OffloadKey]
     """The committed keys."""
-    to_load: Counter[OffloadKey]
-    """The committed keys the request has not loaded yet."""
+    to_load: set[OffloadKey]
+    """The committed keys the request has not loaded yet.
+    once."""
     loaded: bool = False
     """Whether the request loaded from it."""
 
@@ -143,7 +143,7 @@ class _Commit:
         another ``CommitHits``. It can when every key in ``keys`` is one of this
         commit's keys that the request has not loaded yet, so this commit's pins
         (or the pins its reply will bring) are enough for them."""
-        return all(self.to_load[key] >= count for key, count in Counter(keys).items())
+        return self.to_load.issuperset(keys)
 
     @property
     def chunk_ids(self) -> dict[OffloadKey, int]:
@@ -334,7 +334,7 @@ class KVPooldClient:
         # Released only after the new commit is sent, so the server pins a key in
         # both before it releases it.
         self._drop_commit(req_id)
-        self._commits[req_id] = _Commit(submission=submission, keys=keys, to_load=Counter(keys))
+        self._commits[req_id] = _Commit(submission=submission, keys=keys, to_load=set(keys))
         return True
 
     def prepare_load(self, req_id: str, keys: Sequence[OffloadKey], positions: Sequence[int | None]) -> list[int]:
@@ -351,8 +351,8 @@ class KVPooldClient:
         assert commit is not None and commit.pinned, f"{req_id} has no pinned commit to load from"
         keys = list(keys)
         for key in keys:
-            assert commit.to_load[key] > 0, f"{key!r} was not committed by {req_id}"
-            commit.to_load[key] -= 1
+            assert key in commit.to_load, f"{key!r} was not committed by {req_id}, or was loaded already"
+            commit.to_load.remove(key)
         commit.loaded = True
         self._session.notify(
             PrepareLoad(req_id=req_id, keys=keys, positions=list(positions), commit_call_id=commit.submission.call_id)
@@ -530,7 +530,7 @@ class KVPooldClient:
     def _drop_commit(self, req_id: str) -> None:
         """Forget the request's commit, releasing the pins no load took."""
         commit = self._commits.pop(req_id, None)
-        if commit is not None and any(commit.to_load.values()):
+        if commit is not None and commit.to_load:
             self._release(commit.submission)
 
     def _drop_store(self, req_id: str) -> None:

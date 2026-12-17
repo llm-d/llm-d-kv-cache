@@ -72,9 +72,9 @@ def check(pool: Pool) -> None:
         # Each commit's pins no load took are among the client's pins.
         committed: dict[bytes, int] = {}
         for commit in client.commits.values():
-            assert +commit, "a commit whose pins every load took is deleted"
-            for key, count in commit.items():
-                committed[key] = committed.get(key, 0) + count
+            assert commit, "a commit whose pins every load took is deleted"
+            for key in commit:
+                committed[key] = committed.get(key, 0) + 1
         for key, count in committed.items():
             assert count <= client.pins.get(key, 0), key
     for key, chunk in chunks.items():
