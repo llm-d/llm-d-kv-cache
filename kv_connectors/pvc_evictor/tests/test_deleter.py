@@ -324,9 +324,9 @@ def test_delete_batch_skips_candidate_refreshed_after_queueing(tmp_path, monkeyp
     os.utime(candidate, (now - 1, now - 7200))
 
     def unexpected_deletion(*args, **kwargs):
-        pytest.fail("A refreshed candidate must not reach rm")
+        pytest.fail("A refreshed candidate must not be unlinked")
 
-    monkeypatch.setattr(_deleter.subprocess, "run", unexpected_deletion)
+    monkeypatch.setattr(_deleter.os, "unlink", unexpected_deletion)
     assert _deleter.delete_batch(queued_paths, dry_run, logging.getLogger("test")) == (0, 0, [])
     assert candidate.read_bytes() == b"warm cache"
 
@@ -548,3 +548,26 @@ def test_delete_file_batch_publishes_same_hashes_as_stored(tmp_path, monkeypatch
     assert removed[0] == "BlockRemoved"
     assert sorted(removed[1]) == sorted(stored[1])
     assert sent[1][1] == "kv@SHARED_STORAGE@org/m"
+
+
+def test_delete_batch_reports_only_files_actually_deleted(tmp_path, monkeypatch):
+    now = 2_000_000_000.0
+    monkeypatch.setattr(_deleter.time, "time", lambda: now)
+    files = []
+    for name in ("a.bin", "b.bin", "c.bin"):
+        p = tmp_path / name
+        p.write_bytes(b"12345")
+        os.utime(p, (now - 7200, now - 7200))
+        files.append(str(p))
+    real_unlink = os.unlink
+
+    def flaky_unlink(path, *args, **kwargs):
+        if path.endswith("b.bin"):
+            raise PermissionError("denied")
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(_deleter.os, "unlink", flaky_unlink)
+    deleted, freed, paths = _deleter.delete_batch(files, False, logging.getLogger("test"))
+    assert (deleted, freed) == (2, 10)
+    assert sorted(os.path.basename(p) for p in paths) == ["a.bin", "c.bin"]
+    assert os.path.exists(files[1])
