@@ -575,7 +575,7 @@ def test_an_offer_before_the_reply_arrives_is_answered_retry_again_and_sends_not
     assert server.sent(Release) == []
 
 
-def test_later_chunks_of_the_offer_are_retried_after_the_replys_keys_to_retry(server, scheduler):
+def test_later_chunks_of_the_offer_are_retried_after_the_reply_names_keys_to_retry(server, scheduler):
     server.handler = store_spec(stored=1, retried=1)
     scheduler.prepare_store("req-1", [chunk(1), chunk(2)], [16, 32], [0, 0], "on_compute", deferrable=True)
     roundtrip(scheduler)
