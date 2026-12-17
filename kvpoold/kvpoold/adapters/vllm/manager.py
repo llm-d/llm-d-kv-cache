@@ -104,7 +104,11 @@ class KVPooldOffloadingManager(OffloadingManager):
         # computed again before they are loaded or offered again, so what the
         # server holds for it is freed rather than held until then.
         self.client.release_preempted(context.preempted_req_ids)
-        self.client.end_step()
+        # vLLM names the requests whose commit stays live: those it scheduled, and
+        # those whose load it accepted but deferred. A commit of any other request
+        # would hold the pool's chunks that no engine can evict, for a load that
+        # will not come.
+        self.client.end_step(context.live_plan_req_ids)
         # The pool has no work of its own that needs the engine to keep stepping.
         return False
 

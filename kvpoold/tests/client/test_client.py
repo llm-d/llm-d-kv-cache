@@ -250,7 +250,7 @@ def test_a_key_is_asked_about_once_however_many_times_it_is_looked_up(server, sc
     assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
     for _ in range(5):
         assert scheduler.lookup("req-1", KEY_A) == "hit_pending"
-    scheduler.end_step()
+    scheduler.end_step([])
     assert scheduler.lookup("req-1", KEY_A) == "hit_pending"
     assert len(server.sent(Lookup)) == 1
 
@@ -298,9 +298,9 @@ def test_lookups_that_detach_together_miss(server, make_client, reply):
 
 def test_lookups_release_nothing(server, scheduler):
     scheduler.lookup("req-1", KEY_A)
-    scheduler.end_step()
+    scheduler.end_step([])
     settle(scheduler, "req-1", KEY_A)
-    scheduler.end_step()
+    scheduler.end_step([])
     scheduler.request_finished("req-1")
     server.of_type(RequestFinished)  # sent after any Release, on the same socket
     assert server.sent(Release) == []
@@ -353,7 +353,7 @@ def test_a_commit_the_server_does_not_pin_is_refused_on_the_next_commit(server, 
     with pytest.raises(AssertionError, match="no pinned commit"):
         scheduler.prepare_load("req-1", [KEY_A], [None])
     # The server pinned nothing, so nothing is released.
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     scheduler.request_finished("req-1")
     server.of_type(RequestFinished)
     assert server.sent(Release) == []
@@ -449,7 +449,7 @@ def test_the_end_of_the_step_releases_what_its_load_did_not_take(server, schedul
     pin(scheduler, "req-1", [KEY_A, KEY_B])
     [commit] = server.sent(CommitHits)
     scheduler.prepare_load("req-1", [KEY_B], [None])
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     [release] = server.of_type(Release)
     assert release.call_id == commit.call_id
 
@@ -457,21 +457,34 @@ def test_the_end_of_the_step_releases_what_its_load_did_not_take(server, schedul
 def test_a_load_that_takes_every_key_releases_nothing(server, scheduler):
     pin(scheduler, "req-1", [KEY_A])
     scheduler.prepare_load("req-1", [KEY_A], [None])
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     scheduler.complete_transfers([CompletedTransfer(keys=[KEY_A], store=False, success=True)])
     server.of_type(CompleteTransfers)  # sent after any Release, on the same socket
     assert server.sent(Release) == []
 
 
-def test_a_pinned_commit_not_loaded_yet_outlives_its_step(server, scheduler):
-    # vLLM may load in a later step, as with a deferred async load.
+def test_a_pinned_commit_not_loaded_yet_outlives_its_step_while_its_request_is_live(server, scheduler):
+    # vLLM may load in a later step, as with a deferred async load, and names the
+    # request whose plan stays live.
     pin(scheduler, "req-1", [KEY_A])
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     settle(scheduler, "req-1", KEY_A)
     assert scheduler.lookup("req-1", KEY_A) == "hit"
     assert scheduler.prepare_load("req-1", [KEY_A], [None]) == [0]
     assert server.sent(Release) == []
     assert len(server.sent(CommitHits)) == 1
+
+
+def test_the_end_of_the_step_releases_a_commit_of_a_request_that_is_not_live(server, scheduler):
+    pin(scheduler, "req-1", [KEY_A])
+    [commit] = server.sent(CommitHits)
+    # vLLM will not load it, so the pins it holds are released: no engine on the
+    # node can evict those chunks until then. The key is readable again, and the
+    # request would have to commit to it anew to load it.
+    scheduler.end_step([])
+    [release] = server.of_type(Release)
+    assert release.call_id == commit.call_id
+    assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
 
 
 # --- Stores -----------------------------------------------------------------------
@@ -714,7 +727,7 @@ def test_a_server_that_lost_the_engine_detaches_the_client(server, make_client, 
     assert client.attach(rank=None) == REGION
     server.handler = answer
     client.lookup("req-1", KEY_A)
-    client.end_step()
+    client.end_step(["req-1"])
     server.of_type(Lookup)  # the request has gone out
     # The answer is read by a later lookup, of the key or of another.
     assert settle(client, "req-1", KEY_A) == "miss"
@@ -733,7 +746,7 @@ def test_a_client_whose_server_is_gone_misses_and_skips_stores_without_waiting(s
 def test_a_detached_client_stays_detached_when_the_server_is_back(server, scheduler):
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
     scheduler.lookup("req-1", KEY_A)
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     assert settle(scheduler, "req-1", KEY_A) == "miss"
     server.handler = serve_everything
     assert not scheduler.attached
@@ -747,7 +760,7 @@ def test_a_detached_client_drops_its_commits_without_releasing_them(server, sche
     pin(scheduler, "req-1", [KEY_A])
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
     scheduler.lookup("req-2", KEY_B)
-    scheduler.end_step()
+    scheduler.end_step(["req-1", "req-2"])
     assert settle(scheduler, "req-2", KEY_B) == "miss"
     assert not scheduler.attached
     scheduler.request_finished("req-1")
@@ -777,7 +790,7 @@ def test_closing_a_detached_scheduler_still_sends_leave(server, make_client, ans
     assert client.attach(rank=None) == REGION
     server.handler = answer
     client.lookup("req-1", KEY_A)
-    client.end_step()
+    client.end_step(["req-1"])
     server.of_type(Lookup)  # the request has gone out
     settle(client, "req-1", KEY_A)
     assert not client.attached

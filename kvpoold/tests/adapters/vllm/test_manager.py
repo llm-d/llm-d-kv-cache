@@ -431,7 +431,7 @@ def test_committed_keys_not_loaded_are_released_at_the_end_of_the_step(engine, r
     assert read_stats(manager)["client_pins"] == 0
 
 
-def test_a_commit_not_loaded_yet_keeps_its_pins_until_its_request_drops_it(engine, read_stats):
+def test_a_commit_not_loaded_yet_keeps_its_pins_while_its_request_is_live(engine, read_stats):
     manager = engine()
     store(manager, [0])
     # Two requests share the prefix; neither gets device blocks this step.
@@ -439,8 +439,10 @@ def test_a_commit_not_loaded_yet_keeps_its_pins_until_its_request_drops_it(engin
     assert commit(manager, [key(0)], ReqContext(req_id="b")) is not None
     assert read_stats(manager)["client_pins"] == 2
 
-    # vLLM may load either in a later step, so the end of the step keeps both.
-    manager.on_schedule_end(SCHEDULE_END)
+    # vLLM may load either in a later step, and names both live, so the end of the
+    # step keeps their pins.
+    live = ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=("a", "b"))
+    manager.on_schedule_end(live)
     assert read_stats(manager)["client_pins"] == 2
 
     # An empty commit drops a's, and b's goes when b finishes.
@@ -448,6 +450,19 @@ def test_a_commit_not_loaded_yet_keeps_its_pins_until_its_request_drops_it(engin
     assert read_stats(manager)["client_pins"] == 1
     manager.on_request_finished(ReqContext(req_id="b"))
     assert read_stats(manager)["client_pins"] == 0
+
+
+def test_a_commit_of_a_request_vllm_no_longer_names_live_is_released(engine, read_stats):
+    manager = engine()
+    store(manager, [0])
+    live = ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=("a",))
+    assert commit(manager, [key(0)], ReqContext(req_id="a")) is not None
+    assert commit(manager, [key(0)], ReqContext(req_id="b")) is not None
+    assert read_stats(manager)["client_pins"] == 2
+
+    # Only a is live: b will not load, so its pin goes now rather than at finish.
+    manager.on_schedule_end(live)
+    assert read_stats(manager)["client_pins"] == 1
 
 
 def test_a_commit_waits_for_its_pins_before_its_keys_hit(engine, read_stats):

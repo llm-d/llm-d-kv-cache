@@ -36,6 +36,9 @@ even before its reply arrives. A store that waits for its reply and does not
 get one may have reserved chunks all the same, so the client releases its call
 too before detaching.
 
+A commit lives until the request loads it, or until the step in which vLLM stops
+keeping the request's plan live, whichever comes first.
+
 When the server does not answer or does not know this engine, the client
 detaches for good, and the engine serves without the pool.
 """
@@ -363,12 +366,19 @@ class KVPooldClient:
         chunk_ids = commit.chunk_ids
         return [chunk_ids[key] for key in keys]
 
-    def end_step(self) -> None:
-        """Called last in each step. Releases what each commit loaded in this step
-        did not load, and forgets the commits the server refused. Other commits are
-        kept, since the engine may load them in a later step."""
+    def end_step(self, live_req_ids: Iterable[str]) -> None:
+        """Called last in each step, with the ids of the requests whose commit vLLM
+        keeps live into the next one: those it scheduled, and those whose load it
+        accepted but deferred. Releases what each commit loaded in this step did not
+        load, and forgets the commits the server refused.
+
+        A commit of a request that is not live is released: vLLM will not load it,
+        and until it is released no engine on the node can evict its chunks. The
+        stores are kept: a reply the engine has not offered again yet still names
+        chunks it may copy into."""
+        live = set(live_req_ids)
         for req_id, commit in list(self._commits.items()):
-            if commit.loaded or commit.refused:
+            if commit.loaded or commit.refused or req_id not in live:
                 self._drop_commit(req_id)
 
     # --- Stores -----------------------------------------------------------------
