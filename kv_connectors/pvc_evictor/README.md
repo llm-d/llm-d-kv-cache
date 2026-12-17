@@ -123,7 +123,7 @@ Accesses served entirely from GPU/CPU cache do not necessarily touch the file.
 - **Automatic Threshold-Based Deletion** - Triggers at 85% usage, stops at 70% (configurable)
 - **Hot Cache Protection** - Skips recently accessed files based on access time
 - **Parallel File Discovery** - Configurable crawler processes (1-16) for multi-TB volumes
-- **Batch Deletion** - Efficient deletion using `xargs rm -f`
+- **Batch Deletion** - In-process `os.unlink`, rechecking access age right before each unlink
 - **Streaming Architecture** - No memory accumulation, works with multi-TB storage
 - **Flat cache layout** - Path-based discovery matching llmd_fs_backend v0.20+ on-disk layout
 - **Aggregated Logging** - Unified system status every 30 seconds

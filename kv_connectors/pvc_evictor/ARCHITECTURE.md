@@ -91,10 +91,10 @@ graph TB
 - **Responsibilities**:
   - Wait for `deletion_event` to be set
   - Dequeue files from file queue
-  - Batch delete files using `xargs rm -f`
+  - Batch delete files with `os.unlink`
   - Report deletion progress to main process
 
-**Batch Deletion**: Groups files into batches (default 100) for efficient deletion using `xargs`.
+**Batch Deletion**: Groups files into batches (default 100) and unlinks them in-process (no subprocess per batch).
 
 ## Inter-Process Communication
 
@@ -167,8 +167,8 @@ result_queue = multiprocessing.Queue()  # All → Main
    - Use the same eligibility helper and threshold as discovery
    - Best effort: the stat check and unlink are not atomic
 
-4. Batch delete eligible files using xargs
-   - Null-terminated input for safety
+4. Unlink each eligible file right after its recheck
+   - Report only the files actually deleted
 
 5. Report progress
    - Send statistics to main process
@@ -208,9 +208,9 @@ process folders already queued, and crawler statistics continue on timed pauses.
 
 ### 3. Batch Deletion vs Individual Deletion
 
-**Decision**: Use batch deletion with `xargs rm -f`
+**Decision**: Batch files, then `os.unlink` each in-process
 
-**Rationale**: Reduces system call overhead for faster deletion throughput. Configurable batch size allows tuning, and null-terminated input handles special characters safely.
+**Rationale**: Batching amortizes queue and event overhead (configurable size). In-process unlink avoids a fork per batch, rechecks age right before each delete, and reports exactly which files were removed.
 
 ### 4. statvfs() vs du for Disk Usage
 
