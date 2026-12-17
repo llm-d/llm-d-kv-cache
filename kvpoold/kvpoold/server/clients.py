@@ -14,7 +14,6 @@
 
 """The pool server's state for each engine attached to it."""
 
-from collections import Counter
 from dataclasses import dataclass, field
 
 from vllm.v1.kv_offload.base import StoreTrigger
@@ -39,10 +38,10 @@ class ClientContext:
     pins: dict[bytes, int] = field(default_factory=dict)
     """Key to the number of pins on it: committed keys, and keys being loaded; the
     client's share of the key's ref_cnt."""
-    commits: dict[int, Counter[bytes]] = field(default_factory=dict)
-    """Each commit's pins that no load took yet, by the call id of its
-    ``CommitHits``: the pins ``Release`` releases. A load's pins are in ``pins``
-    only."""
+    commits: dict[int, set[bytes]] = field(default_factory=dict)
+    """Each commit's keys whose pin no load took yet, by the call id of its
+    ``CommitHits``: the pins ``Release`` releases. A commit pins each of its keys
+    once. A load's pins are in ``pins`` only."""
     writes: dict[bytes, Write] = field(default_factory=dict)
     """Keys with ref_cnt -1 the client fills."""
     requests: dict[str, dict[bytes, int]] = field(default_factory=dict)
