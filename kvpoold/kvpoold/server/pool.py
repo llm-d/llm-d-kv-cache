@@ -39,7 +39,6 @@ request's state in the manager and the cache policy, and the positions of its
 keys. ``request_finished`` hands it to the manager's ``on_request_finished``.
 """
 
-from collections import Counter
 from collections.abc import Iterable, Sequence
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -110,7 +109,7 @@ class Pool:
         assert isinstance(spec, CPULoadStoreSpec)
         for key in keys:
             client.pins[key] = client.pins.get(key, 0) + 1
-        client.commits[commit_call_id] = Counter(keys)
+        client.commits[commit_call_id] = set(keys)
         return spec.chunk_ids.tolist()
 
     def prepare_load(
@@ -126,18 +125,17 @@ class Pool:
         of the keys: the cache policy's access and the peers' demand.
 
         Return True once the pins are handed over.
-        Return False, changing nothing, when the commit is unknown,
-        or it pins fewer of a key than ``keys`` names it.
+        Return False, changing nothing, when the commit is unknown or does not hold
+        every key.
 
         ``complete_load`` releases the load's pins; the rest stay with the commit
         until ``release``. The load counts as a use, not the commit: a commit the
         request never loads is not a use."""
         commit = client.commits.get(commit_call_id)
-        wanted = Counter(keys)
-        if commit is None or any(commit[key] < count for key, count in wanted.items()):
+        if commit is None or not commit.issuperset(keys):
             return False
-        commit.subtract(wanted)
-        if not +commit:
+        commit.difference_update(keys)
+        if not commit:
             del client.commits[commit_call_id]
         context = self._req_context(client, req_id, keys, positions)
         # As vLLM's prepare_load records it for a load.
@@ -149,7 +147,7 @@ class Pool:
 
     def complete_load(self, client: ClientContext, keys: Iterable[OffloadKey]) -> None:
         """vLLM's complete_load: each key's pin is released."""
-        self._release_pins(client, Counter(keys).items())
+        self._release_pins(client, ((key, 1) for key in keys))
 
     def release(self, client: ClientContext, call_id: int) -> None:
         """Free what the client's call ``call_id`` holds: the pins of its commit that
@@ -159,7 +157,7 @@ class Pool:
         kept, even on the same keys."""
         commit = client.commits.pop(call_id, None)
         if commit is not None:
-            self._release_pins(client, [(key, count) for key, count in commit.items() if count > 0])
+            self._release_pins(client, ((key, 1) for key in commit))
         self._fail_writes(client, [key for key, write in client.writes.items() if write.call_id == call_id])
 
     def prepare_store(

@@ -184,11 +184,12 @@ def test_a_load_keeps_another_clients_pin(pool, a, b):
     check(pool)
 
 
-def test_a_load_needs_a_commit_pin_for_each_time_it_names_a_key(pool, a):
-    store(pool, a, "r1", [0])
-    commit(pool, a, "r2", 0)
-    assert not load(pool, a, "r2", 0, 0)
-    assert a.pins == {key(0): 1}
+def test_a_key_is_loaded_from_its_commit_once(pool, a):
+    store(pool, a, "r1", [0, 1])
+    commit(pool, a, "r2", 0, 1)
+    assert load(pool, a, "r2", 0)
+    assert not load(pool, a, "r2", 0)
+    assert a.pins == {key(0): 1, key(1): 1}
     check(pool)
 
 
