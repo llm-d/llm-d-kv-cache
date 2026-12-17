@@ -1,0 +1,46 @@
+name: kvpoold CI
+
+on:
+  pull_request:
+    paths:
+      - 'kvpoold/**'
+      - '.github/workflows/ci-kvpoold.yaml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'kvpoold/**'
+      - '.github/workflows/ci-kvpoold.yaml'
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces.
+concurrency:
+  group: ci-kvpoold-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The vLLM commit kvpoold is tested with (docs/upstream-versions.md), a main
+  # commit no release has. vLLM publishes a wheel for every main commit at
+  # https://wheels.vllm.ai/<commit>.
+  VLLM_COMMIT: cf0b43a3c2d5a4602d8c89bc8e4fd12e21526a1c
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kvpoold
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install vLLM from its wheel for ${{ env.VLLM_COMMIT }}
+        run: |
+          pip install uv
+          uv pip install --system vllm --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}"
+      - name: Install kvpoold
+        run: uv pip install --system -e ".[dev]" --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}"
+      - run: pytest tests/ -v
