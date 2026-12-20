@@ -26,6 +26,30 @@ MINUTES_TO_SECONDS = 60.0  # Conversion factor from minutes to seconds
 QUEUE_FULL_SLEEP_SECONDS = 0.1  # Sleep duration when queue is full
 DISCOVERY_LOG_INTERVAL = 10000  # Log every N files discovered
 QUEUE_PUT_TIMEOUT_SECONDS = 0.1  # Timeout for non-blocking queue put
+RESCAN_DELAY_MIN_SECONDS = 1.0  # Wait between sweeps that queued files
+RESCAN_DELAY_MAX_SECONDS = 60.0  # Cap for the backoff after sweeps that queued nothing
+RESCAN_DELAY_DELETING_MAX_SECONDS = 5.0  # Lower cap while deletion is on: hot files cool down
+
+
+def next_rescan_delay(previous_delay: float, queued_this_sweep: int, deleting: bool = False) -> float:
+    """Back off between sweeps that queue nothing (e.g. every file is still hot)."""
+    if queued_this_sweep > 0:
+        return RESCAN_DELAY_MIN_SECONDS
+    cap = RESCAN_DELAY_DELETING_MAX_SECONDS if deleting else RESCAN_DELAY_MAX_SECONDS
+    return min(previous_delay * 2, cap)
+
+
+def wait_before_rescan(delay: float, deletion_event, shutdown_event) -> None:
+    """Sleep up to `delay`, waking early on shutdown or when deletion turns on."""
+    was_deleting = deletion_event.is_set()
+    deadline = time.monotonic() + delay
+    while not shutdown_event.is_set():
+        remaining = deadline - time.monotonic()
+        deleting = deletion_event.is_set()
+        if remaining <= 0 or (deleting and not was_deleting):
+            return
+        was_deleting = deleting
+        shutdown_event.wait(min(remaining, 0.5))
 
 
 def safe_scandir(path: str) -> Iterator[os.DirEntry]:
@@ -196,17 +220,18 @@ def stream_cache_files_with_mapper(
                 continue
             has_hex3_dirs = True
 
-            # If the hex3 directory itself is empty, queue it!
-            if is_dir_empty(hex3_dir.path):
-                queue_folder(hex3_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
-                continue
-
-            # Apply hex modulo filtering for load balancing across crawlers.
+            # Apply hex modulo filtering before listing the bucket, so each crawler
+            # only opens the buckets of its own shard.
             hex_int = hex_to_int(hex3_dir.name)
             if hex_int is None:
                 continue
             hex_mod = hex_int % HEX_MODULO_BASE
             if not (modulo_range_min <= hex_mod <= modulo_range_max):
+                continue
+
+            # If the hex3 directory itself is empty, queue it!
+            if is_dir_empty(hex3_dir.path):
+                queue_folder(hex3_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
                 continue
 
             has_hex2_dirs = False
@@ -345,8 +370,10 @@ def crawler_process(
             interval=AGGREGATED_LOGGING_INTERVAL_SECONDS,
         )
 
+    rescan_delay = RESCAN_DELAY_MIN_SECONDS
     try:
         while not shutdown_event.is_set():
+            queued_before_sweep = files_queued
             # Stream files from assigned hex range using FileMapper
             hex_bucket_len = config_dict.get("hex_bucket_len", 3)
             file_stream = stream_cache_files_with_mapper(
@@ -426,8 +453,14 @@ def crawler_process(
                         f"(queued {files_queued}, queue={queue_size}, deletion={deletion_state})"
                     )
 
-            # If we've scanned everything, wait a bit before rescanning
-            shutdown_event.wait(1.0)
+            # If we've scanned everything, wait before rescanning. Back off while
+            # sweeps queue nothing, so an idle cache is not re-stat'ed every second.
+            # Pre-filling the queue while deletion is off is not urgent: deletion turning
+            # on wakes the wait below, so only queued work during deletion resets it.
+            deleting = deletion_event.is_set()
+            queued = files_queued - queued_before_sweep if deleting else 0
+            rescan_delay = next_rescan_delay(rescan_delay, queued, deleting)
+            wait_before_rescan(rescan_delay, deletion_event, shutdown_event)
 
             report_stats()
 

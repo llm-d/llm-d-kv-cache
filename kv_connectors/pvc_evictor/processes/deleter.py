@@ -7,7 +7,6 @@ import multiprocessing
 import multiprocessing.queues
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -92,89 +91,64 @@ def delete_batch(
     file_access_time_threshold_minutes: float = DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES,
 ) -> tuple[int, int, list[str]]:
     """
-    Delete a batch of files using xargs rm -f (batch deletion).
+    Delete a batch of files with os.unlink.
 
-    If xargs fails, logs error and skips the batch (files will be retried in next cycle).
+    Files that fail to delete are skipped and retried by a later crawl.
 
     On success, the parent directory of each deleted file is offered to
     folder_queue (if provided) so the folder cleaner can reap it once empty.
 
     Returns: (files_deleted, bytes_freed, deleted_paths)
     """
-    valid_paths = []
-    total_bytes = 0
+    deleted_paths = []
+    freed = 0
+    cold = 0
     hot_skipped = 0
     access_time_threshold_seconds = file_access_time_threshold_minutes * 60.0
     now = time.time()
 
-    # Candidates may have become hot while waiting in the queue. Reuse the
-    # size stat to revalidate their age. This is not atomic with unlink, and
-    # still depends on the filesystem/connector reporting accurate atime.
+    # Candidates may have become hot while waiting in the queue. Recheck the
+    # age right before each unlink, reusing the stat that gives the size. This
+    # is not atomic with unlink, and still depends on the filesystem/connector
+    # reporting accurate atime.
     for path_str in file_paths:
         try:
-            file_path = Path(path_str)
-            stat = file_path.stat()
-            if is_recently_accessed(stat.st_atime, now, access_time_threshold_seconds):
-                hot_skipped += 1
-                continue
-            valid_paths.append(path_str)
-            total_bytes += stat.st_size
-        except Exception:
+            stat = os.stat(path_str)
+        except OSError:
             continue
+        if is_recently_accessed(stat.st_atime, now, access_time_threshold_seconds):
+            hot_skipped += 1
+            continue
+        cold += 1
+        if dry_run:
+            continue
+        try:
+            os.unlink(path_str)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logger.debug("Failed to delete %s: %s", path_str, e)
+            continue
+        deleted_paths.append(path_str)
+        freed += stat.st_size
 
     if hot_skipped:
         logger.info("Skipped %d recently accessed candidates in deletion batch", hot_skipped)
 
-    if not valid_paths:
-        # Candidates may have become hot, vanished, or become unreadable
-        # since queueing. A later crawl can reconsider them if eligible.
-        return 0, 0, []
-
     if dry_run:
-        logger.debug(f"[DRY RUN] Would delete {len(valid_paths)} files")
-        return len(valid_paths), 0, []
+        if cold:
+            logger.debug(f"[DRY RUN] Would delete {cold} files")
+        return cold, 0, []
 
-    # Use xargs rm -f for batch deletion
-    # Use null-terminated input for xargs -0 (safe handling of file paths with special characters)
-    try:
-        input_data = "\0".join(valid_paths).encode("utf-8")
-        result = subprocess.run(
-            ["xargs", "-0", "rm", "-f"],
-            input=input_data,
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
-
-        if result.returncode == 0:
-            # Offer each freshly-emptied parent directory to the folder cleaner.
-            # We just removed these files, so the parent is a deletion candidate;
-            # os.rmdir in the cleaner is a no-op if another file lands there first.
-            if folder_queue is not None:
-                for parent in {str(Path(f).parent) for f in valid_paths}:
-                    with contextlib.suppress(Exception):
-                        folder_queue.put_nowait(parent)
-            return len(valid_paths), total_bytes, valid_paths
-        else:
-            # Log error and skip batch - files will be retried in next cycle
-            logger.error(
-                f"xargs rm failed (returncode={result.returncode}), skipping batch of {len(valid_paths)} files. "
-                f"Files will be retried in next cycle."
-            )
-            if result.stderr:
-                logger.debug(f"xargs stderr: {result.stderr.decode('utf-8', errors='ignore')}")
-            return 0, 0, []
-    except subprocess.TimeoutExpired:
-        logger.error(
-            f"xargs rm timed out, skipping batch of {len(valid_paths)} files. Files will be retried in next cycle."
-        )
-        return 0, 0, []
-    except Exception as e:
-        logger.error(
-            f"Batch deletion error: {e}, skipping batch of {len(valid_paths)} files. "
-            f"Files will be retried in next cycle."
-        )
-        return 0, 0, []
+    # Offer each freshly-emptied parent directory to the folder cleaner.
+    # os.rmdir in the cleaner is a no-op if another file lands there first.
+    if folder_queue is not None:
+        for parent in {os.path.dirname(f) for f in deleted_paths}:
+            with contextlib.suppress(Exception):
+                folder_queue.put_nowait(parent)
+    if len(deleted_paths) < cold:
+        logger.info("Deleted %d of %d files in batch", len(deleted_paths), cold)
+    return len(deleted_paths), freed, deleted_paths
 
 
 def delete_file_batch(
