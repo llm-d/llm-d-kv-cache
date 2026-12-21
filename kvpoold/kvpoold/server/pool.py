@@ -235,11 +235,11 @@ class Pool:
         """vLLM's counters since the last call. Reading them resets them."""
         return self.manager.get_stats()
 
-    def attach_client(self, client_id: str) -> ClientContext:
-        """The engine's record, created on its first attach."""
+    def attach_client(self, client_id: str, session_id: str = "") -> ClientContext:
+        """The engine's record, created on its first attach with ``session_id``."""
         client = self.clients.get(client_id)
         if client is None:
-            client = self.clients[client_id] = ClientContext(client_id=client_id)
+            client = self.clients[client_id] = ClientContext(client_id=client_id, session_id=session_id)
         return client
 
     def detach_client(self, client_id: str) -> None:

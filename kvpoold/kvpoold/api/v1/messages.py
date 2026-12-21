@@ -70,6 +70,9 @@ class Attach(_Call):
     kv_bytes_per_chunk: int
     """The bytes of one chunk across every rank of the engine. It must be the
     region's chunk size, the server's ``--kv-bytes-per-chunk``."""
+    session_id: str = ""
+    """A random id per client, which is also its connection's routing id, so the
+    server still knows the session after the connection drops and comes back."""
 
 
 class Lookup(_Call):

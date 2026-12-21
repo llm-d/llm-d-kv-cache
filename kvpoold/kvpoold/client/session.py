@@ -43,7 +43,9 @@ LEAVE_FLUSH_MS = 1000
 
 
 class Session:
-    def __init__(self, address: str) -> None:
+    def __init__(self, address: str, routing_id: bytes) -> None:
+        """``routing_id`` names this connection to the server, and stays the same
+        when the connection drops and comes back."""
         self._call_ids = itertools.count(1)
         self._encoder = msgspec.msgpack.Encoder()
         self._decoder = msgspec.msgpack.Decoder(FromServer)
@@ -52,6 +54,7 @@ class Session:
         # Set before connect(): queue nothing while no server is connected.
         self._dealer.setsockopt(zmq.IMMEDIATE, 1)
         self._dealer.setsockopt(zmq.LINGER, 0)
+        self._dealer.setsockopt(zmq.ROUTING_ID, routing_id)
         self._dealer.setsockopt(zmq.HEARTBEAT_IVL, HEARTBEAT_IVL_MS)
         self._dealer.setsockopt(zmq.HEARTBEAT_TIMEOUT, HEARTBEAT_TIMEOUT_MS)
         self._dealer.connect(address)

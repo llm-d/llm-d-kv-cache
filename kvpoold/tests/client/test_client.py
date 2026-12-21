@@ -195,6 +195,22 @@ def test_attach_sends_the_engine_id_rank_version_and_chunk_size(server, make_cli
     )
 
 
+def test_the_attach_names_the_session_that_is_also_the_routing_id(server, make_client):
+    """The server knows a session by its routing id, so a connection that drops and
+    comes back is still the same session."""
+    make_client().attach(rank=None)
+    [attach] = server.of_type(Attach)
+    assert attach.session_id, "a session has an id"
+    assert server._peer == attach.session_id.encode(), "and it is the routing id"
+
+
+def test_each_client_has_its_own_session(server, make_client):
+    make_client().attach(rank=None)
+    make_client().attach(rank=None)
+    first, second = server.of_type(Attach, count=2)
+    assert first.session_id != second.session_id
+
+
 def test_a_worker_gets_the_region_and_is_not_an_attached_scheduler(server, make_client):
     client = make_client()
     assert client.attach(rank=0) == REGION

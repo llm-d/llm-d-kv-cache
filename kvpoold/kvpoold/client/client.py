@@ -39,6 +39,7 @@ detaches for good, and the engine serves without the pool.
 """
 
 import logging
+import secrets
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -220,7 +221,9 @@ class KVPooldClient:
         self._attach_timeout_ms = attach_timeout_ms
         self._call_timeout_ms = call_timeout_ms
         self._submit_timeout_ms = submit_timeout_ms
-        self._session = Session(address)
+        self.session_id = secrets.token_hex(8)
+        """This client's session, which the server knows by its routing id."""
+        self._session = Session(address, self.session_id.encode())
         self._attached = False
         """Whether this is the engine's request connection and is attached now."""
         self._must_leave = False
@@ -267,6 +270,7 @@ class KVPooldClient:
             client_id=self.client_id,
             rank=rank,
             kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+            session_id=self.session_id,
         )
         if isinstance(reply, AttachOk):
             self._attached = self._must_leave = rank is None

@@ -15,6 +15,8 @@
 """A stand-in for one engine process: a DEALER that sends requests and notices
 and waits for replies."""
 
+import secrets
+
 import msgspec
 import zmq
 from vllm.utils.network_utils import make_zmq_socket
@@ -34,8 +36,12 @@ def key(i: int, group: int = 0) -> bytes:
 
 class FakeEngineProcess:
     def __init__(self, address: str) -> None:
+        self.session_id = secrets.token_hex(8)
+        """The session this process attaches with, and its connection's routing id."""
         self._ctx = zmq.Context()
-        self._dealer = make_zmq_socket(self._ctx, address, zmq.DEALER, bind=False, linger=0)
+        self._dealer = make_zmq_socket(
+            self._ctx, address, zmq.DEALER, bind=False, linger=0, identity=self.session_id.encode()
+        )
         self._encoder = msgspec.msgpack.Encoder()
         self._decoder = msgspec.msgpack.Decoder(FromServer)
         self._next_call_id = 1
@@ -96,6 +102,7 @@ class FakeEngineProcess:
             client_id=client_id,
             rank=rank,
             kv_bytes_per_chunk=kv_bytes_per_chunk,
+            session_id=self.session_id,
         )
 
     def close(self) -> None:

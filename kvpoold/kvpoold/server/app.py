@@ -294,7 +294,7 @@ class KVPooldServer:
             # from 1 again. Move the old session's records aside so the call ids cannot
             # collide; they are freed at the transfer timeout.
             self.pool.disconnect_client(msg.client_id, self._clock())
-        self.pool.attach_client(msg.client_id)
+        self.pool.attach_client(msg.client_id, msg.session_id if msg.rank is None else "")
         if msg.rank is None:
             self._forget_identity(msg.client_id)
             self._client_id_by_identity[identity] = msg.client_id

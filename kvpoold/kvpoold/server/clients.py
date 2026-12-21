@@ -77,6 +77,8 @@ class ClientContext:
 
     client_id: str
     """The engine's id."""
+    session_id: str = ""
+    """The scheduler's session, which is also its connection's routing id."""
     commits: dict[int, Commit] = field(default_factory=dict)
     """Commits by call id."""
     loads: dict[int, Load] = field(default_factory=dict)

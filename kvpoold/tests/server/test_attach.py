@@ -75,6 +75,19 @@ def test_a_scheduler_that_attaches_again_keeps_its_engines_chunks(engine, engine
     assert lookup(again, "r2", 0) == "hit"
 
 
+def test_the_server_records_the_schedulers_session(tier, engine_process):
+    process = engine_process()
+    assert isinstance(process.attach("engine-a", rank=None), AttachOk)
+    assert tier.server.pool.clients["engine-a"].session_id == process.session_id
+
+
+def test_a_new_session_under_the_same_id_is_recorded(tier, engine_process):
+    engine_process().attach("engine-a", rank=None)
+    second = engine_process()
+    second.attach("engine-a", rank=None)
+    assert tier.server.pool.clients["engine-a"].session_id == second.session_id
+
+
 def test_a_request_from_a_process_that_has_not_attached_gets_unknown_client(engine_process):
     process = engine_process()
     call_id = process.next_call_id()
