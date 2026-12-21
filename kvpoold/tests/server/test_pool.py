@@ -58,6 +58,8 @@ _call_ids = itertools.count(1)
 """The call ids of the ``PrepareStore`` and ``CommitHits`` requests the tests send."""
 _commit_call_ids: dict[tuple[str, str], int] = {}
 """Each request's latest commit, by client and request: its call id."""
+_store_call_ids: dict[tuple[str, str], int] = {}
+"""Each request's latest store, by client and request: its call id."""
 
 
 def store_call(
@@ -70,12 +72,13 @@ def store_call(
     drain: bool = False,
 ):
     """Send a ``PrepareStore`` for the keys with a call id of its own."""
+    store_call_id = _store_call_ids[client.client_id, req_id] = next(_call_ids)
     return pool.prepare_store(
         client,
         req_id,
         [key(i) for i in ids],
         [position(i) for i in ids],
-        store_call_id=next(_call_ids),
+        store_call_id=store_call_id,
         trigger=trigger,
         now=clock.now,
         drain=drain,
@@ -87,8 +90,13 @@ def store(pool: Pool, client: ClientContext, req_id: str, ids: list[int]):
     ids and the keys to offer again."""
     result = store_call(pool, client, req_id, ids)
     assert result is not None
-    pool.complete_store(client, result[0], success=True)
+    finish_store(pool, client, req_id, result[0])
     return result
+
+
+def finish_store(pool: Pool, client: ClientContext, req_id: str, keys: list[bytes], success: bool = True) -> None:
+    """Complete the request's latest store, naming it by its call id."""
+    pool.complete_store(client, _store_call_ids.get((client.client_id, req_id)), keys, success)
 
 
 def commit(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> list[int] | None:
@@ -109,9 +117,9 @@ def load(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> bool:
     )
 
 
-def pin_count(client: ClientContext, key: bytes) -> int:
-    """The client's pins on the key: its load pins and the commits holding it."""
-    return len(client.loads.get(key, ())) + sum(key in commit.keys for commit in client.commits.values())
+def complete(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> None:
+    """Complete the load from the request's latest commit, naming it by its call id."""
+    pool.complete_load(client, _commit_call_ids.get((client.client_id, req_id)), [key(i) for i in ids])
 
 
 def any_pins(pool: Pool) -> bool:
@@ -120,9 +128,12 @@ def any_pins(pool: Pool) -> bool:
 
 
 def pins(client: ClientContext) -> dict[bytes, int]:
-    """The client's pins per key: its loads and the commits holding the key."""
-    keys = set(client.loads) | {key for commit in client.commits.values() for key in commit.keys}
-    return {key: pin_count(client, key) for key in keys if pin_count(client, key)}
+    """The client's pins per key: from its loads and from its commits."""
+    counts: dict[bytes, int] = {}
+    for held in [*client.loads.values(), *client.commits.values()]:
+        for pinned in held.keys:
+            counts[pinned] = counts.get(pinned, 0) + 1
+    return counts
 
 
 def release(pool: Pool, client: ClientContext, req_id: str) -> None:
@@ -202,7 +213,7 @@ def test_the_commit_pin_carries_the_load_until_complete_load(pool, a):
     assert stats(pool, a)["num_pinned_chunks"] == 2
     check(pool)
 
-    pool.complete_load(a, [key(0), key(1)])
+    complete(pool, a, "r2", 0, 1)
     assert pins(a) == {}
     assert stats(pool, a)["num_evictable_chunks"] == 2
     check(pool)
@@ -216,7 +227,7 @@ def test_a_load_keeps_another_clients_pin(pool, a, b):
     assert (pins(a), pins(b)) == ({key(0): 1}, {key(0): 1})
     check(pool)
 
-    pool.complete_load(a, [key(0)])
+    complete(pool, a, "r2", 0)
     assert stats(pool, a)["num_pinned_chunks"] == 1
     check(pool)
 
@@ -274,7 +285,7 @@ def test_releasing_a_commit_keeps_the_pins_its_load_took(pool, a):
 
     release(pool, a, "r2")
     assert pins(a) == {key(0): 1}
-    pool.complete_load(a, [key(0)])
+    complete(pool, a, "r2", 0)
     assert pins(a) == {}
     check(pool)
 
@@ -302,7 +313,7 @@ def test_a_successful_store_makes_its_keys_evictable(pool, a):
     assert stats(pool, a)["num_write_pending_chunks"] == 2
     check(pool)
 
-    pool.complete_store(a, [key(0), key(1)], success=True)
+    finish_store(pool, a, "r1", [key(0), key(1)])
     assert set(a.writes) == set()
     assert stats(pool, a)["num_evictable_chunks"] == 2
     assert lookup(pool, a, "r2", 0) is LookupResult.HIT
@@ -311,7 +322,7 @@ def test_a_successful_store_makes_its_keys_evictable(pool, a):
 
 def test_a_failed_store_frees_its_chunks(pool, a):
     store_call(pool, a, "r1", [0])
-    pool.complete_store(a, [key(0)], success=False)
+    finish_store(pool, a, "r1", [key(0)], success=False)
     assert lookup(pool, a, "r2", 0) is LookupResult.MISS
     assert stats(pool, a)["num_free_chunks"] == 4
     check(pool)
@@ -319,14 +330,15 @@ def test_a_failed_store_frees_its_chunks(pool, a):
 
 def test_a_repeated_completion_changes_nothing(pool, a):
     keys_to_store, _, _ = store(pool, a, "r1", [0])
-    pool.complete_store(a, keys_to_store, success=False)
+    finish_store(pool, a, "r1", keys_to_store, success=False)
     assert lookup(pool, a, "r2", 0) is LookupResult.HIT
     check(pool)
 
 
 def test_a_client_cannot_complete_another_clients_write(pool, a, b):
     store_call(pool, a, "r1", [0])
-    pool.complete_store(b, [key(0)], success=False)
+    # Even naming the call: it is a's, not b's.
+    pool.complete_store(b, _store_call_ids["engine-a", "r1"], [key(0)], success=False)
     assert key(0) in a.writes
     assert lookup(pool, b, "r2", 0) is LookupResult.HIT_PENDING
     check(pool)
@@ -338,7 +350,7 @@ def test_a_key_already_in_the_pool_is_not_handed_out_again(pool, a, b):
     assert result is not None
     assert result[0] == []
     # A completion for it is not among the client's writes.
-    pool.complete_store(b, [key(0)], success=False)
+    finish_store(pool, b, "r2", [key(0)], success=False)
     assert lookup(pool, a, "r3", 0) is LookupResult.HIT
     check(pool)
 
@@ -423,7 +435,7 @@ def test_releasing_a_store_frees_only_its_own_reservation(pool, a):
 
 def test_releasing_a_store_keeps_the_keys_it_already_completed(pool, a):
     reserve(pool, a, "r1", [0, 1], store_call_id=7)
-    pool.complete_store(a, [key(0)], success=True)
+    pool.complete_store(a, 7, [key(0)], success=True)
 
     pool.release(a, 7)
 
@@ -444,7 +456,7 @@ def test_a_handoff_store_completes_under_its_own_trigger(pool, a):
     reserve(pool, a, "r1", [0], store_call_id=7, trigger="on_handoff")
     assert a.writes == {key(0): 7}
     assert a.stores[7].trigger is StoreTrigger.ON_HANDOFF
-    pool.complete_store(a, [key(0)], success=True)
+    pool.complete_store(a, 7, [key(0)], success=True)
     assert a.writes == {}
     assert lookup(pool, a, "r2", 0) is LookupResult.HIT
     check(pool)
@@ -666,7 +678,7 @@ class _Shared:
         return [self.chunk_ids[i] for i in ids]
 
     def complete_load(self, req_id, ids):
-        self.pool.complete_load(self.client, [key(i) for i in ids])
+        self.pool.complete_load(self.client, self.commit_call_ids[req_id], [key(i) for i in ids])
 
     def end_step(self):
         for commit_call_id in self.step_commits:
@@ -677,11 +689,11 @@ class _Shared:
         result = store_call(self.pool, self.client, req_id, ids)
         if result is None:
             return None
-        self.last_stored = result[0]
+        self.last_stored = (req_id, result[0])
         return result
 
     def complete_store(self):
-        self.pool.complete_store(self.client, self.last_stored, success=True)
+        finish_store(self.pool, self.client, *self.last_stored)
 
     def finish(self, req_id):
         self.pool.request_finished(self.client, req_id)
@@ -738,15 +750,15 @@ def test_the_same_answers_chunks_and_evictions_as_vllms_manager(cache_policy):
 
 
 def test_two_commits_on_one_key_load_one_and_complete_it_frees_the_load_pin(pool, a):
-    """The completion names keys, not calls, so the oldest load pin goes: here the
-    one the load created, while the other commit keeps its own pin."""
+    """The completion names the load's call, so exactly that load's pin goes, and
+    the other commit keeps its own pin on the same key."""
     store(pool, a, "r1", [0])
     commit(pool, a, "r2", 0)
     commit(pool, a, "r3", 0)
     assert load(pool, a, "r3", 0)
     assert pins(a) == {key(0): 2}
 
-    pool.complete_load(a, [key(0)])
+    complete(pool, a, "r3", 0)
     assert pins(a) == {key(0): 1}, "one pin is left"
     assert a.loads == {}, "and it is not a load pin"
     assert a.commits, "it is the commit the load did not take"
@@ -808,9 +820,60 @@ def test_a_load_that_never_completes_is_freed_at_the_transfer_timeout(pool, a):
     check(pool)
 
 
+def test_a_late_completion_of_an_expired_load_keeps_another_loads_pin(pool, a):
+    """The sweep released a hung load's pin; when that load completes after all, it
+    names a call the server no longer holds, so the pin of a load still copying the
+    same chunk stays."""
+    store(pool, a, "r1", [0])
+    commit(pool, a, "r2", 0)
+    load(pool, a, "r2", 0)
+    pool.sweep(clock.now + TRANSFER_TIMEOUT_SECONDS)
+    assert a.loads == {}, "the hung load expired"
+
+    commit(pool, a, "r3", 0)
+    load(pool, a, "r3", 0)
+    complete(pool, a, "r2", 0)  # the hung load completes late
+    assert pins(a) == {key(0): 1}, "the live load keeps its pin"
+    assert stats(pool, a)["num_pinned_chunks"] == 1, "and vLLM still counts it"
+    check(pool)
+
+
+def test_a_late_completion_of_an_expired_store_keeps_a_new_stores_write(pool, a):
+    """The server failed a hung store; the client then reserves the same key again in
+    a new store. When the hung store completes after all, it names a call the server
+    no longer holds, so the new store's write stays pending until its own copy
+    completes, rather than becoming readable while it is still being written."""
+    reserve(pool, a, "r1", [0], store_call_id=7)
+    pool.sweep(clock.now + LEASE_SECONDS)  # reclaims store 7
+    pool.sweep(clock.now + LEASE_SECONDS + TRANSFER_TIMEOUT_SECONDS)  # and fails it
+    assert a.stores == {}
+
+    reserve(pool, a, "r2", [0], store_call_id=8)
+    pool.complete_store(a, 7, [key(0)], success=True)  # store 7 completes late
+    assert a.writes == {key(0): 8}, "the new store's write is still pending"
+    assert stats(pool, a)["num_write_pending_chunks"] == 1
+
+    pool.complete_store(a, 8, [key(0)], success=True)
+    assert a.writes == {}
+    assert lookup(pool, a, "r3", 0) is LookupResult.HIT
+    check(pool)
+
+
+def test_a_load_completed_in_parts_keeps_its_other_pins(pool, a):
+    store(pool, a, "r1", [0, 1])
+    commit(pool, a, "r2", 0, 1)
+    load(pool, a, "r2", 0, 1)
+
+    complete(pool, a, "r2", 0)
+    assert pins(a) == {key(1): 1}, "the key still being copied stays pinned"
+    complete(pool, a, "r2", 1)
+    assert a.loads == {}
+    check(pool)
+
+
 def test_a_completion_with_no_load_pin_changes_nothing(pool, a):
     store(pool, a, "r1", [0])
-    pool.complete_load(a, [key(0)])
+    pool.complete_load(a, None, [key(0)])
     assert a.loads == {}
     check(pool)
 

@@ -81,7 +81,11 @@ def store(process: FakeEngineProcess, req_id: str, ids: list[int], trigger: str 
         PrepareStore, req_id=req_id, keys=[key(i) for i in ids], positions=[None] * len(ids), trigger=trigger
     )
     assert isinstance(reply, StoreSpec)
-    process.send(CompleteTransfers(transfers=[CompletedTransfer(keys=reply.keys_to_store, store=True, success=True)]))
+    process.send(
+        CompleteTransfers(
+            transfers=[CompletedTransfer(keys=reply.keys_to_store, store=True, success=True, call_id=reply.call_id)]
+        )
+    )
     # So another engine's lookup that follows sees the chunk as stored, not pending.
     barrier(process)
     return reply

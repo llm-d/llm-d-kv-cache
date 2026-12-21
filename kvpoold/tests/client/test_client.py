@@ -467,9 +467,30 @@ def test_a_load_that_takes_every_key_releases_nothing(server, scheduler):
     pin(scheduler, "req-1", [KEY_A])
     scheduler.prepare_load("req-1", [KEY_A], [None])
     scheduler.end_step()
-    scheduler.complete_transfers([CompletedTransfer(keys=[KEY_A], store=False, success=True)])
+    scheduler.complete_transfers([("req-1", CompletedTransfer(keys=[KEY_A], store=False, success=True))])
     server.of_type(CompleteTransfers)  # sent after any Release, on the same socket
     assert server.sent(Release) == []
+
+
+def test_a_loads_completion_names_the_commit_it_loaded_from(server, scheduler):
+    """The server holds a load's pins under its commit's call id, so the completion
+    names it, and releases exactly that load's pins."""
+    pin(scheduler, "req-1", [KEY_A])
+    [commit] = server.sent(CommitHits)
+    scheduler.prepare_load("req-1", [KEY_A], [None])
+    scheduler.end_step()
+    scheduler.complete_transfers([("req-1", CompletedTransfer(keys=[KEY_A], store=False, success=True))])
+    [notice] = server.of_type(CompleteTransfers)
+    assert [transfer.call_id for transfer in notice.transfers] == [commit.call_id]
+
+
+def test_a_stores_completion_names_the_store_that_reserved_its_chunks(server, scheduler):
+    plan = scheduler.prepare_store("req-1", [KEY_A], [0], [0], "on_compute")
+    assert plan is not None and plan.keys_to_store
+    [reserved] = server.of_type(PrepareStore)
+    scheduler.complete_transfers([("req-1", CompletedTransfer(keys=plan.keys_to_store, store=True, success=True))])
+    [notice] = server.of_type(CompleteTransfers)
+    assert [transfer.call_id for transfer in notice.transfers] == [reserved.call_id]
 
 
 def test_a_pinned_commit_not_loaded_yet_outlives_its_step(server, scheduler):
@@ -678,7 +699,7 @@ def test_a_steps_transfers_go_in_one_notice_in_order(server, scheduler):
         CompletedTransfer(keys=[KEY_A], store=True, success=False),
         CompletedTransfer(keys=[KEY_B], store=False, success=True),
     ]
-    scheduler.complete_transfers(transfers)
+    scheduler.complete_transfers([("req-1", transfer) for transfer in transfers])
     scheduler.request_finished("req-1")
     [notice] = server.of_type(CompleteTransfers)
     assert notice.transfers == transfers
@@ -800,6 +821,25 @@ def test_closing_a_worker_sends_no_leave(server, make_client):
 # --- Reclaim ----------------------------------------------------------------------
 
 
+def index_matches(client: KVPooldClient) -> bool:
+    """Whether the call-id index names exactly the client's current commits and stores."""
+    expected = {commit.submission.call_id: req_id for req_id, commit in client._commits.items()}
+    expected |= {store.submission.call_id: req_id for req_id, store in client._stores.items()}
+    return client._requests_by_call == expected
+
+
+def test_the_call_index_follows_every_commit_and_store(server, scheduler):
+    pin(scheduler, "r1", [KEY_A])
+    assert scheduler.commit_hits("r1", [KEY_B])  # a commit to other keys replaces it
+    assert scheduler.prepare_store("r2", [KEY_A], [0], [0], "on_compute", deferrable=True) is not None
+    assert index_matches(scheduler)
+    roundtrip(scheduler)
+    scheduler.prepare_store("r2", [KEY_A], [0], [0], "on_compute", deferrable=True)  # takes the reply
+    scheduler.request_finished("r1")
+    assert index_matches(scheduler)
+    assert scheduler._requests_by_call == {}
+
+
 def test_a_reclaim_of_a_commit_the_engine_never_loaded_is_released(server, scheduler):
     """The server asks for a commit the engine has not handed to a copy, so the
     client releases it and the server frees the pins."""
@@ -877,7 +917,7 @@ def test_a_reclaim_of_a_store_already_handed_to_the_engine_is_not_released(serve
     assert server.sent(Release) == [], "the store is in use"
 
     # Its completion ends the reservation, and then a reclaim is released.
-    scheduler.complete_transfers([CompletedTransfer(keys=plan.keys_to_store, store=True, success=True)])
+    scheduler.complete_transfers([("r1", CompletedTransfer(keys=plan.keys_to_store, store=True, success=True))])
     server.of_type(CompleteTransfers)
     server.start(Reclaim(call_id=sent.call_id))
     for _ in range(200):

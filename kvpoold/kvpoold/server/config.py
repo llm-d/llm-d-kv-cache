@@ -35,12 +35,11 @@ class ServerConfig:
     cache_policy_module_path: str | None = None
     """Module to load ``cache_policy`` from when it is not one of vLLM's built-in policies."""
     lease_seconds: float = 30.0
-    """How long a commit or a store reservation is held before the server asks the
-    client for it with ``Reclaim``."""
+    """How long a commit or store reservation lasts before the server sends a
+    ``Reclaim`` for it."""
     transfer_timeout_seconds: float = 300.0
-    """How long a chunk is held for a copy that may be running. A load, a write, or an
-    unanswered reclaim still open after this belongs to an engine that is hung or dead,
-    whether or not the server noticed, so the server frees it on its own."""
+    """How long the server waits for a copy before freeing its chunks itself. Covers
+    loads and stores that never complete, and reclaims that get no answer."""
 
     def __post_init__(self) -> None:
         # vLLM's region maps whole pages per chunk.

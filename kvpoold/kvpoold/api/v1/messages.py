@@ -129,6 +129,11 @@ class CompletedTransfer(msgspec.Struct, kw_only=True, frozen=True, array_like=Tr
     """True for a store, False for a load."""
     success: bool
     """False when a worker reported the job failed."""
+    call_id: int | None = None
+    """The call the job belongs to: the ``CommitHits`` a load came from, or the
+    ``PrepareStore`` that reserved a store's chunks. The server completes only what
+    that call holds, so a late completion cannot affect another call on the same
+    keys. None if the client does not know the call."""
 
 
 class CompleteTransfers(_Message):
@@ -218,19 +223,15 @@ class UnknownClient(_Call):
 
 
 class Reclaim(_Call):
-    """The server asks the client for what one of its calls holds: the pins of a
-    ``CommitHits`` that no load took, or the chunks a ``PrepareStore`` reserved that
-    were not copied into. The client answers by releasing the call, if it has not
-    handed its chunk ids to the engine, and otherwise leaves it: the load or the copy
-    is under way, and frees the pins when it completes. A call the client does not
-    hold is answered by releasing it, so the server frees it too.
+    """Sent by the server when a commit's or store's lease ends, asking the engine
+    to give it back. The only message the server sends unprompted.
 
-    The only message the server starts. It carries the ``call_id`` of the call it
-    asks about, so a client matches it to its own submissions rather than to the
-    replies it awaits."""
+    The engine answers with ``Release`` if it has not used the call's chunk ids
+    yet, or if it does not know the call. If a load or copy is in progress, it
+    sends nothing, and the completion frees the chunks."""
 
     call_id: int
-    """The call id of the ``CommitHits`` or ``PrepareStore`` to reclaim."""
+    """The ``CommitHits`` or ``PrepareStore`` being reclaimed."""
 
 
 # --- What each side decodes -------------------------------------------------

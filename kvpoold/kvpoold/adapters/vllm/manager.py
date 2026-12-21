@@ -145,10 +145,14 @@ class KVPooldOffloadingManager(OffloadingManager):
     # --- Completions --------------------------------------------------------------
 
     def on_step_end(self, context: StepEndContext) -> StepResult:
-        """Send the step's finished loads and stores to the server in one notice."""
+        """Send the step's finished loads and stores to the server in one notice. Each
+        goes with its request's id, which names a load to the client."""
         self.client.complete_transfers(
             [
-                CompletedTransfer(keys=list(t.keys), store=t.trigger is not None, success=t.success)
+                (
+                    t.req_context.req_id,
+                    CompletedTransfer(keys=list(t.keys), store=t.trigger is not None, success=t.success),
+                )
                 for t in context.transfers
             ]
         )

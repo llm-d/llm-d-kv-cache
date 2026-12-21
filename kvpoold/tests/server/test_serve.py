@@ -61,7 +61,11 @@ def test_a_stored_key_is_a_hit_that_loads_from_its_chunk(tier, engine):
     )
     assert read_stats(tier, scheduler)["client_pins"] == 2
 
-    scheduler.send(CompleteTransfers(transfers=[CompletedTransfer(keys=[key(0), key(1)], store=False, success=True)]))
+    scheduler.send(
+        CompleteTransfers(
+            transfers=[CompletedTransfer(keys=[key(0), key(1)], store=False, success=True, call_id=committed.call_id)]
+        )
+    )
     scheduler.send(RequestFinished(req_id="r2"))
     values = read_stats(tier, scheduler)
     assert values["client_pins"] == 0
@@ -104,7 +108,11 @@ def test_a_released_commit_keeps_the_pins_its_load_took(tier, engine):
     scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None], commit_call_id=committed.call_id))
     scheduler.send(Release(call_id=committed.call_id))
     assert read_stats(tier, scheduler)["client_pins"] == 1  # key 0's, until its load completes
-    scheduler.send(CompleteTransfers(transfers=[CompletedTransfer(keys=[key(0)], store=False, success=True)]))
+    scheduler.send(
+        CompleteTransfers(
+            transfers=[CompletedTransfer(keys=[key(0)], store=False, success=True, call_id=committed.call_id)]
+        )
+    )
     assert read_stats(tier, scheduler)["client_pins"] == 0
 
 
@@ -141,15 +149,17 @@ def test_one_notice_completes_loads_and_stores_in_order(tier, engine):
     committed = commit(scheduler, "r2", [0])
     assert committed is not None
     scheduler.send(PrepareLoad(req_id="r2", keys=[key(0)], positions=[None], commit_call_id=committed.call_id))
-    scheduler.call(PrepareStore, req_id="r3", keys=[key(1), key(2)], positions=[None, None], trigger="on_compute")
+    reserved = scheduler.call(
+        PrepareStore, req_id="r3", keys=[key(1), key(2)], positions=[None, None], trigger="on_compute"
+    )
     assert read_stats(tier, scheduler)["client_writes"] == 2
 
     scheduler.send(
         CompleteTransfers(
             transfers=[
-                CompletedTransfer(keys=[key(0)], store=False, success=True),
-                CompletedTransfer(keys=[key(1)], store=True, success=True),
-                CompletedTransfer(keys=[key(2)], store=True, success=False),
+                CompletedTransfer(keys=[key(0)], store=False, success=True, call_id=committed.call_id),
+                CompletedTransfer(keys=[key(1)], store=True, success=True, call_id=reserved.call_id),
+                CompletedTransfer(keys=[key(2)], store=True, success=False, call_id=reserved.call_id),
             ]
         )
     )

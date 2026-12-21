@@ -45,8 +45,8 @@ def stats(pool: Pool, client: ClientContext) -> dict[str, int]:
 
 
 def _pin_total(client: ClientContext) -> int:
-    """Every pin the client holds: on its keys from loads, and from its commits."""
-    return sum(len(expiries) for expiries in client.loads.values()) + sum(
+    """Every pin the client holds: from its loads, and from its commits."""
+    return sum(len(load.keys) for load in client.loads.values()) + sum(
         len(commit.keys) for commit in client.commits.values()
     )
 
@@ -55,9 +55,9 @@ def check(pool: Pool) -> None:
     """Assert that the manager's counters and chunk pool, and the clients' pins and
     writes, are consistent with each other.
 
-    For each key, its ``ref_cnt`` is the sum over attached and departed clients of
-    the key's load pins and of the commits holding it. A key with ``ref_cnt`` -1 is
-    in exactly one client's writes, and in no pin record."""
+    For each key, its ``ref_cnt`` is the number of loads and commits holding it,
+    over attached and departed clients. A key with ``ref_cnt`` -1 is in exactly one
+    client's writes, and in no pin record."""
     manager = pool.manager
     chunks = resident_chunks(pool)
 
@@ -74,9 +74,10 @@ def check(pool: Pool) -> None:
     pins: dict[bytes, int] = {}
     writes: dict[bytes, int] = {}
     for client in [*pool.clients.values(), *pool.departed]:
-        for key, expiries in client.loads.items():
-            assert expiries, "a key with no load pins is deleted"
-            pins[key] = pins.get(key, 0) + len(expiries)
+        for load in client.loads.values():
+            assert load.keys, "a load whose keys all completed is deleted"
+            for key in load.keys:
+                pins[key] = pins.get(key, 0) + 1
         for commit in client.commits.values():
             assert commit.keys, "a commit whose pins every load took is deleted"
             for key in commit.keys:

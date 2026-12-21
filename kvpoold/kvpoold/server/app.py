@@ -117,14 +117,13 @@ class KVPooldServer:
             self.sweep_if_due()
 
     def sweep_if_due(self) -> None:
-        """Sweep when ``_sweep_interval`` has passed since the last one, and send the
-        ``Reclaim`` messages the sweep started."""
+        """Run the pool's sweep if ``_sweep_interval`` has passed, and send the
+        ``Reclaim`` messages it starts."""
         now = self._clock()
         if now < self._next_sweep:
             return
         self._next_sweep = now + self._sweep_interval
-        # A failed sweep is logged and retried at the next interval, rather than
-        # stopping the server for every engine on the node.
+        # Log a failed sweep and retry next interval, rather than stop the server.
         try:
             self.pool.sweep(now)
             for client_id, call_id in self.pool.reclaims:
@@ -133,7 +132,7 @@ class KVPooldServer:
             logger.exception("The sweep failed")
 
     def _send_reclaim(self, client_id: str, call_id: int) -> None:
-        """Ask a client for the pins or reservation of one of its calls."""
+        """Send a ``Reclaim`` for one of the engine's calls."""
         for identity, served in self._client_id_by_identity.items():
             if served == client_id:
                 self._send_to(identity, Reclaim(call_id=call_id))
@@ -258,10 +257,10 @@ class KVPooldServer:
             case CompleteTransfers():
                 for transfer in message.transfers:
                     if transfer.store:
-                        pool.complete_store(client, transfer.keys, transfer.success)
+                        pool.complete_store(client, transfer.call_id, transfer.keys, transfer.success)
                     else:
                         # A failed load is released as a done one.
-                        pool.complete_load(client, transfer.keys)
+                        pool.complete_load(client, transfer.call_id, transfer.keys)
             case RequestFinished():
                 pool.request_finished(client, message.req_id)
             case Release():
@@ -291,10 +290,9 @@ class KVPooldServer:
             )
 
         if msg.rank is None and msg.client_id in self.pool.clients:
-            # A scheduler attaching again starts a new session, whose call ids start
-            # over and would collide with the records of the earlier one. Those
-            # records may still be in use by the earlier session's copies, so they are
-            # held as a departed client's, and the new session starts empty.
+            # A scheduler attaching again starts a new session, which numbers its calls
+            # from 1 again. Move the old session's records aside so the call ids cannot
+            # collide; they are freed at the transfer timeout.
             self.pool.disconnect_client(msg.client_id, self._clock())
         self.pool.attach_client(msg.client_id)
         if msg.rank is None:

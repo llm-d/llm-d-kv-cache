@@ -63,9 +63,8 @@ class Session:
         self._replies: dict[int, FromServer] = {}
         """The replies that arrived for those requests, waiting for ``take_replies``."""
         self._reclaims: list[Reclaim] = []
-        """The server's ``Reclaim`` messages, waiting for ``take_reclaims``. They are
-        not replies: each names one of the client's calls by its own ``call_id``,
-        which may be a call still awaiting its reply."""
+        """``Reclaim`` messages waiting for ``take_reclaims``. They are not replies,
+        although each carries the call id of one of the client's calls."""
 
     def connected(self, timeout_ms: int = 0) -> bool:
         """Whether a pool server is connected, waiting up to ``timeout_ms`` for one."""
@@ -133,8 +132,8 @@ class Session:
         return settled
 
     def take_reclaims(self) -> list[Reclaim]:
-        """Without blocking: the ``Reclaim`` messages that arrived since the last
-        call, in the order they did."""
+        """The ``Reclaim`` messages received since the last call, in order. Does not
+        block."""
         self._drain()
         reclaims, self._reclaims = self._reclaims, []
         return reclaims
@@ -165,8 +164,8 @@ class Session:
         late reply to a ``call`` that timed out, or to a submitted request that
         has been given up on.
 
-        A ``Reclaim`` is the server's, not a reply, so it never settles a submission
-        and never takes one's place, whatever call id it names."""
+        A ``Reclaim`` is set aside for ``take_reclaims``, never taken as a reply,
+        even when its call id matches a pending request."""
         if isinstance(reply, Reclaim):
             self._reclaims.append(reply)
             return

@@ -115,7 +115,7 @@ def test_extra_trailing_elements_of_a_message_are_ignored():
 
 def test_extra_trailing_elements_of_a_transfer_are_ignored():
     tag = CompleteTransfers.__struct_config__.tag
-    long = msgspec.msgpack.encode([tag, [[[KEY_A], True, False, "extra"]]])
+    long = msgspec.msgpack.encode([tag, [[[KEY_A], True, False, None, "extra"]]])
     assert SERVER.decode(long) == CompleteTransfers(
         transfers=[CompletedTransfer(keys=[KEY_A], store=True, success=False)]
     )
