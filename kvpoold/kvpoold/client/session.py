@@ -29,7 +29,7 @@ from typing import Any
 import msgspec
 import zmq
 
-from kvpoold.api.v1 import FromServer, ToServer
+from kvpoold.api.v1 import FromServer, Reclaim, ToServer
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,10 @@ class Session:
         requests submitted before it."""
         self._replies: dict[int, FromServer] = {}
         """The replies that arrived for those requests, waiting for ``take_replies``."""
+        self._reclaims: list[Reclaim] = []
+        """The server's ``Reclaim`` messages, waiting for ``take_reclaims``. They are
+        not replies: each names one of the client's calls by its own ``call_id``,
+        which may be a call still awaiting its reply."""
 
     def connected(self, timeout_ms: int = 0) -> bool:
         """Whether a pool server is connected, waiting up to ``timeout_ms`` for one."""
@@ -128,6 +132,13 @@ class Session:
             settled[call_id] = None
         return settled
 
+    def take_reclaims(self) -> list[Reclaim]:
+        """Without blocking: the ``Reclaim`` messages that arrived since the last
+        call, in the order they did."""
+        self._drain()
+        reclaims, self._reclaims = self._reclaims, []
+        return reclaims
+
     def notify(self, notice: ToServer) -> None:
         """Send a notice, which gets no reply. It is dropped while no server is connected."""
         if not self._send(notice):
@@ -137,6 +148,7 @@ class Session:
         """Close the connection, after up to ``LEAVE_FLUSH_MS`` for queued messages to go out."""
         self._deadlines.clear()
         self._replies.clear()
+        self._reclaims.clear()
         self._dealer.close(linger=LEAVE_FLUSH_MS)
         self._context.term()
 
@@ -151,7 +163,13 @@ class Session:
     def _keep(self, reply: FromServer) -> None:
         """Keep a reply to a submitted request for ``take_replies``, and drop any other: a
         late reply to a ``call`` that timed out, or to a submitted request that
-        has been given up on."""
+        has been given up on.
+
+        A ``Reclaim`` is the server's, not a reply, so it never settles a submission
+        and never takes one's place, whatever call id it names."""
+        if isinstance(reply, Reclaim):
+            self._reclaims.append(reply)
+            return
         if reply.call_id in self._deadlines:
             self._replies[reply.call_id] = reply
 

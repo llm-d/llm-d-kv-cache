@@ -29,6 +29,20 @@ from kvpoold.api.v1 import (
 
 from .fake_engine import FakeEngineProcess, key
 
+
+class Clock:
+    """A clock the tests move by hand."""
+
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 BARRIER_KEY = b"\xff" * 36
 """A key no test stores, so the lookup of it is a miss that changes no pin."""
 

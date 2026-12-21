@@ -31,6 +31,8 @@ must be restarted. The server's ``serve`` loops until it is told to stop, and
 
 import logging
 import threading
+import time
+from collections.abc import Callable
 
 import msgspec
 import zmq
@@ -51,6 +53,7 @@ from kvpoold.api.v1 import (
     NotCommitted,
     PrepareLoad,
     PrepareStore,
+    Reclaim,
     Refused,
     Release,
     Request,
@@ -69,12 +72,17 @@ logger = logging.getLogger(__name__)
 
 
 class KVPooldServer:
-    def __init__(self, config: ServerConfig) -> None:
+    def __init__(self, config: ServerConfig, *, clock: Callable[[], float] = time.monotonic) -> None:
         self.config = config
+        self._clock = clock
+        self._sweep_interval = min(1.0, config.lease_seconds / 4)
+        self._next_sweep = float("-inf")
         # The records first: a cache policy that cannot start costs no pre-fault.
         self.pool = Pool(
             config.num_chunks,
             config.cache_policy,
+            config.lease_seconds,
+            config.transfer_timeout_seconds,
             cache_policy_module_path=config.cache_policy_module_path,
         )
         # A new instance starts a new region, so the files of an earlier one are of no use.
@@ -106,7 +114,31 @@ class KVPooldServer:
         logger.info("pool server serving")
         while not stop.is_set():
             self.poll(poll_ms)
-            # No sweep, no drain, no snapshot in phase 0.
+            self.sweep_if_due()
+
+    def sweep_if_due(self) -> None:
+        """Sweep when ``_sweep_interval`` has passed since the last one, and send the
+        ``Reclaim`` messages the sweep started."""
+        now = self._clock()
+        if now < self._next_sweep:
+            return
+        self._next_sweep = now + self._sweep_interval
+        # A failed sweep is logged and retried at the next interval, rather than
+        # stopping the server for every engine on the node.
+        try:
+            self.pool.sweep(now)
+            for client_id, call_id in self.pool.reclaims:
+                self._send_reclaim(client_id, call_id)
+        except Exception:
+            logger.exception("The sweep failed")
+
+    def _send_reclaim(self, client_id: str, call_id: int) -> None:
+        """Ask a client for the pins or reservation of one of its calls."""
+        for identity, served in self._client_id_by_identity.items():
+            if served == client_id:
+                self._send_to(identity, Reclaim(call_id=call_id))
+                return
+        logger.warning("Could not reclaim %d from %s: it has no request connection", call_id, client_id)
 
     def poll(self, timeout_ms: int) -> int:
         """Wait up to ``timeout_ms`` for messages, handle every pending one, and
@@ -119,6 +151,7 @@ class KVPooldServer:
                 frames = self._router.recv_multipart(zmq.NOBLOCK)
             except zmq.Again:
                 break
+            self.sweep_if_due()
             if len(frames) != 3 or frames[1] != b"":
                 logger.warning("Dropped a message with a malformed envelope (%d frames)", len(frames))
                 continue
@@ -146,7 +179,7 @@ class KVPooldServer:
             return
 
         if isinstance(message, Attach):
-            self._reply(identity, self._on_attach(identity, message))
+            self._send_to(identity, self._on_attach(identity, message))
             return
 
         client = self._client(identity)
@@ -154,7 +187,7 @@ class KVPooldServer:
             # Requests are answered so the sender knows it is not attached;
             # notices from a process that has not attached are dropped.
             if isinstance(message, Request):
-                self._reply(identity, UnknownClient(call_id=message.call_id))
+                self._send_to(identity, UnknownClient(call_id=message.call_id))
             return
 
         try:
@@ -165,31 +198,40 @@ class KVPooldServer:
                 return
             reply = Refused(call_id=message.call_id, reason="the pool server failed to serve it")
         if reply is not None:
-            self._reply(identity, reply)
+            self._send_to(identity, reply)
 
     def _client(self, identity: bytes) -> ClientContext | None:
         client_id = self._client_id_by_identity.get(identity)
         return self.clients.get(client_id) if client_id is not None else None
 
-    def _reply(self, identity: bytes, reply: FromServer) -> None:
-        self._router.send_multipart([identity, b"", self._encoder.encode(reply)])
+    def _send_to(self, identity: bytes, message: FromServer) -> None:
+        """Send ``message`` to the connection ``identity`` names."""
+        self._router.send_multipart([identity, b"", self._encoder.encode(message)])
 
     def _serve(self, client: ClientContext, message: ToServer) -> FromServer | None:
         """Serve one message from an attached client; return the reply to a
         request, or None for a notice."""
         pool = self.pool
+        now = self._clock()
         match message:
             case Lookup():
                 result = pool.lookup(client, message.req_id, message.key)
                 return LookupOk(call_id=message.call_id, result=result.name.lower())
             case CommitHits():
-                chunk_ids = pool.commit_hits(client, message.req_id, message.keys, commit_call_id=message.call_id)
+                chunk_ids = pool.commit_hits(
+                    client, message.req_id, message.keys, commit_call_id=message.call_id, now=now
+                )
                 if chunk_ids is None:
                     return NotCommitted(call_id=message.call_id)
                 return Committed(call_id=message.call_id, chunk_ids=chunk_ids)
             case PrepareLoad():
                 loaded = pool.prepare_load(
-                    client, message.req_id, message.keys, message.positions, commit_call_id=message.commit_call_id
+                    client,
+                    message.req_id,
+                    message.keys,
+                    message.positions,
+                    commit_call_id=message.commit_call_id,
+                    now=now,
                 )
                 if not loaded:
                     logger.warning("%s loaded keys its commit did not pin; the load was not recorded", client.client_id)
@@ -201,6 +243,7 @@ class KVPooldServer:
                     message.positions,
                     store_call_id=message.call_id,
                     trigger=message.trigger,
+                    now=now,
                     drain=message.drain,
                 )
                 if stored is None:
@@ -247,6 +290,12 @@ class KVPooldServer:
                 f"{self.region.kv_bytes_per_chunk} bytes (kvpoold's --kv-bytes-per-chunk)"
             )
 
+        if msg.rank is None and msg.client_id in self.pool.clients:
+            # A scheduler attaching again starts a new session, whose call ids start
+            # over and would collide with the records of the earlier one. Those
+            # records may still be in use by the earlier session's copies, so they are
+            # held as a departed client's, and the new session starts empty.
+            self.pool.disconnect_client(msg.client_id, self._clock())
         self.pool.attach_client(msg.client_id)
         if msg.rank is None:
             self._forget_identity(msg.client_id)

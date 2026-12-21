@@ -23,10 +23,11 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 
 from kvpoold.api.v1 import StoreTrigger as APIStoreTrigger
-from kvpoold.server.clients import ClientContext, Write
+from kvpoold.server.clients import ClientContext
 from kvpoold.server.pool import Pool
 
 from .fake_engine import key
+from .helpers import Clock
 from .invariants import check, stats
 
 
@@ -34,8 +35,12 @@ def position(i: int) -> int:
     return 16 * (i + 1)
 
 
+LEASE_SECONDS = 30.0
+TRANSFER_TIMEOUT_SECONDS = 300.0
+
+
 def make_pool(num_chunks: int = 4, cache_policy: str = "lru") -> Pool:
-    return Pool(num_chunks, cache_policy)
+    return Pool(num_chunks, cache_policy, LEASE_SECONDS, TRANSFER_TIMEOUT_SECONDS)
 
 
 def add_client(pool: Pool, client_id: str) -> ClientContext:
@@ -45,6 +50,9 @@ def add_client(pool: Pool, client_id: str) -> ClientContext:
 def lookup(pool: Pool, client: ClientContext, req_id: str, i: int) -> LookupResult:
     return pool.lookup(client, req_id, key(i))
 
+
+clock = Clock()
+"""The time the pool's records see; tests advance it to reach a deadline."""
 
 _call_ids = itertools.count(1)
 """The call ids of the ``PrepareStore`` and ``CommitHits`` requests the tests send."""
@@ -69,6 +77,7 @@ def store_call(
         [position(i) for i in ids],
         store_call_id=next(_call_ids),
         trigger=trigger,
+        now=clock.now,
         drain=drain,
     )
 
@@ -85,7 +94,7 @@ def store(pool: Pool, client: ClientContext, req_id: str, ids: list[int]):
 def commit(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> list[int] | None:
     """Commit the request to the keys, as a ``CommitHits`` with a call id of its own."""
     commit_call_id = _commit_call_ids[client.client_id, req_id] = next(_call_ids)
-    return pool.commit_hits(client, req_id, [key(i) for i in ids], commit_call_id=commit_call_id)
+    return pool.commit_hits(client, req_id, [key(i) for i in ids], commit_call_id=commit_call_id, now=clock.now)
 
 
 def load(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> bool:
@@ -96,7 +105,24 @@ def load(pool: Pool, client: ClientContext, req_id: str, *ids: int) -> bool:
         [key(i) for i in ids],
         [position(i) for i in ids],
         commit_call_id=_commit_call_ids.get((client.client_id, req_id), 0),
+        now=clock.now,
     )
+
+
+def pin_count(client: ClientContext, key: bytes) -> int:
+    """The client's pins on the key: its load pins and the commits holding it."""
+    return len(client.loads.get(key, ())) + sum(key in commit.keys for commit in client.commits.values())
+
+
+def any_pins(pool: Pool) -> bool:
+    """Whether any attached or departed client holds a pin or a write."""
+    return any(not client.is_empty for client in [*pool.clients.values(), *pool.departed])
+
+
+def pins(client: ClientContext) -> dict[bytes, int]:
+    """The client's pins per key: its loads and the commits holding the key."""
+    keys = set(client.loads) | {key for commit in client.commits.values() for key in commit.keys}
+    return {key: pin_count(client, key) for key in keys if pin_count(client, key)}
 
 
 def release(pool: Pool, client: ClientContext, req_id: str) -> None:
@@ -128,15 +154,26 @@ def test_a_lookup_pins_nothing(pool, a):
     assert lookup(pool, a, "r2", 1) is LookupResult.MISS
     assert store_call(pool, a, "r1", [2]) is not None
     assert lookup(pool, a, "r3", 2) is LookupResult.HIT_PENDING
-    assert a.pins == {}
+    assert pins(a) == {}
     assert stats(pool, a)["num_pinned_chunks"] == 0
+    check(pool)
+
+
+def test_a_commit_that_names_a_key_twice_pins_it_once(pool, a):
+    """The commit records one pin per key, so it takes one: a second pin would be
+    held by no record, and nothing would ever release it."""
+    _, chunk_ids, _ = store(pool, a, "r1", [0, 1])
+    assert commit(pool, a, "r2", 0, 1, 0) == [chunk_ids[0], chunk_ids[1], chunk_ids[0]]
+    assert pins(a) == {key(0): 1, key(1): 1}
+    release(pool, a, "r2")
+    assert stats(pool, a)["num_pinned_chunks"] == 0, "the release frees every pin the commit took"
     check(pool)
 
 
 def test_a_commit_pins_every_key_for_the_client(pool, a):
     store(pool, a, "r1", [0, 1])
     assert commit(pool, a, "r2", 0, 1)
-    assert a.pins == {key(0): 1, key(1): 1}
+    assert pins(a) == {key(0): 1, key(1): 1}
     assert stats(pool, a)["num_pinned_chunks"] == 2
     check(pool)
 
@@ -147,7 +184,7 @@ def test_a_commit_with_a_key_that_is_not_readable_pins_nothing(pool, a, unreadab
     if unreadable == "pending":
         assert store_call(pool, a, "r1", [1]) is not None
     assert not commit(pool, a, "r2", 0, 1)
-    assert a.pins == {}
+    assert pins(a) == {}
     assert stats(pool, a)["num_pinned_chunks"] == 0
     check(pool)
 
@@ -161,12 +198,12 @@ def test_the_commit_pin_carries_the_load_until_complete_load(pool, a):
     _, chunk_ids, _ = store(pool, a, "r1", [0, 1])
     assert commit(pool, a, "r2", 0, 1) == chunk_ids
     assert load(pool, a, "r2", 0, 1)
-    assert a.pins == {key(0): 1, key(1): 1}
+    assert pins(a) == {key(0): 1, key(1): 1}
     assert stats(pool, a)["num_pinned_chunks"] == 2
     check(pool)
 
     pool.complete_load(a, [key(0), key(1)])
-    assert a.pins == {}
+    assert pins(a) == {}
     assert stats(pool, a)["num_evictable_chunks"] == 2
     check(pool)
 
@@ -176,7 +213,7 @@ def test_a_load_keeps_another_clients_pin(pool, a, b):
     commit(pool, a, "r2", 0)
     commit(pool, b, "r3", 0)
     load(pool, a, "r2", 0)
-    assert (a.pins, b.pins) == ({key(0): 1}, {key(0): 1})
+    assert (pins(a), pins(b)) == ({key(0): 1}, {key(0): 1})
     check(pool)
 
     pool.complete_load(a, [key(0)])
@@ -185,11 +222,16 @@ def test_a_load_keeps_another_clients_pin(pool, a, b):
 
 
 def test_a_key_is_loaded_from_its_commit_once(pool, a):
+    """A commit pins one unit of ``ref_cnt`` per key, not per name, so its key loads
+    once: a second load of it has no pin to take."""
     store(pool, a, "r1", [0, 1])
     commit(pool, a, "r2", 0, 1)
+    assert pins(a) == {key(0): 1, key(1): 1}
     assert load(pool, a, "r2", 0)
-    assert not load(pool, a, "r2", 0)
-    assert a.pins == {key(0): 1, key(1): 1}
+    assert not load(pool, a, "r2", 0), "the commit's one pin on the key is gone"
+    # Naming the key twice in one load does not make two pins of it either.
+    assert not load(pool, a, "r2", 0, 0)
+    assert pins(a) == {key(0): 1, key(1): 1}, "the load kept its own pin"
     check(pool)
 
 
@@ -211,17 +253,17 @@ def test_releasing_a_commit_releases_its_own_pins(pool, a):
     store(pool, a, "r1", [0])
     commit(pool, a, "r2", 0)
     commit(pool, a, "r3", 0)
-    assert a.pins[key(0)] == 2
+    assert pins(a)[key(0)] == 2
 
     release(pool, a, "r2")
-    assert a.pins[key(0)] == 1
+    assert pins(a)[key(0)] == 1
     check(pool)
 
     # A commit released already has nothing left to release.
     release(pool, a, "r2")
-    assert a.pins[key(0)] == 1
+    assert pins(a)[key(0)] == 1
     release(pool, a, "r3")
-    assert a.pins == {}
+    assert pins(a) == {}
     check(pool)
 
 
@@ -231,9 +273,9 @@ def test_releasing_a_commit_keeps_the_pins_its_load_took(pool, a):
     assert load(pool, a, "r2", 0)
 
     release(pool, a, "r2")
-    assert a.pins == {key(0): 1}
+    assert pins(a) == {key(0): 1}
     pool.complete_load(a, [key(0)])
-    assert a.pins == {}
+    assert pins(a) == {}
     check(pool)
 
 
@@ -301,6 +343,18 @@ def test_a_key_already_in_the_pool_is_not_handed_out_again(pool, a, b):
     check(pool)
 
 
+def test_a_store_that_reserves_nothing_is_not_recorded(pool, a, b):
+    """A plan with no keys to store holds no chunk, so its lease never starts a
+    reclaim."""
+    store(pool, a, "r1", [0])
+    result = store_call(pool, b, "r2", [0])
+    assert result is not None and result[0] == []
+    assert b.stores == {} and b.writes == {}
+    pool.sweep(clock.now + LEASE_SECONDS)
+    assert pool.reclaims == []
+    check(pool)
+
+
 def test_a_key_being_written_is_not_handed_out_to_another_client(pool, a, b):
     store_call(pool, a, "r1", [0])
     result = store_call(pool, b, "r2", [0])
@@ -345,6 +399,7 @@ def reserve(
         [position(i) for i in ids],
         store_call_id=store_call_id,
         trigger=trigger,
+        now=clock.now,
     )
     assert result is not None and result[0] == [key(i) for i in ids]
 
@@ -355,7 +410,8 @@ def test_releasing_a_store_frees_only_its_own_reservation(pool, a):
 
     pool.release(a, 7)
 
-    assert a.writes == {key(2): Write(8, StoreTrigger.ON_COMPUTE)}
+    assert a.writes == {key(2): 8}
+    assert a.stores[8].trigger is StoreTrigger.ON_COMPUTE
     assert [lookup(pool, a, "r3", i) for i in (0, 1, 2)] == [
         LookupResult.MISS,
         LookupResult.MISS,
@@ -379,13 +435,15 @@ def test_releasing_a_store_keeps_the_keys_it_already_completed(pool, a):
 def test_releasing_an_unknown_store_changes_nothing(pool, a):
     reserve(pool, a, "r1", [0], store_call_id=7)
     pool.release(a, 99)
-    assert a.writes == {key(0): Write(7, StoreTrigger.ON_COMPUTE)}
+    assert a.writes == {key(0): 7}
+    assert a.stores[7].trigger is StoreTrigger.ON_COMPUTE
     check(pool)
 
 
 def test_a_handoff_store_completes_under_its_own_trigger(pool, a):
     reserve(pool, a, "r1", [0], store_call_id=7, trigger="on_handoff")
-    assert a.writes == {key(0): Write(7, StoreTrigger.ON_HANDOFF)}
+    assert a.writes == {key(0): 7}
+    assert a.stores[7].trigger is StoreTrigger.ON_HANDOFF
     pool.complete_store(a, [key(0)], success=True)
     assert a.writes == {}
     assert lookup(pool, a, "r2", 0) is LookupResult.HIT
@@ -585,7 +643,9 @@ class _Shared:
 
     def commit(self, req_id, ids):
         commit_call_id = next(_call_ids)
-        chunk_ids = self.pool.commit_hits(self.client, req_id, [key(i) for i in ids], commit_call_id=commit_call_id)
+        chunk_ids = self.pool.commit_hits(
+            self.client, req_id, [key(i) for i in ids], commit_call_id=commit_call_id, now=clock.now
+        )
         if chunk_ids is None:
             return False
         self.chunk_ids.update(zip(ids, chunk_ids, strict=True))
@@ -601,6 +661,7 @@ class _Shared:
             [key(i) for i in ids],
             [position(i) for i in ids],
             commit_call_id=self.commit_call_ids[req_id],
+            now=clock.now,
         )
         return [self.chunk_ids[i] for i in ids]
 
@@ -671,3 +732,199 @@ def test_the_same_answers_chunks_and_evictions_as_vllms_manager(cache_policy):
         expected = getattr(vanilla, op)(*args)
         assert getattr(shared, op)(*args) == expected, (op, *args)
         check(shared.pool)
+
+
+# --- Leases, reclaim and the transfer timeout -------------------------------------
+
+
+def test_two_commits_on_one_key_load_one_and_complete_it_frees_the_load_pin(pool, a):
+    """The completion names keys, not calls, so the oldest load pin goes: here the
+    one the load created, while the other commit keeps its own pin."""
+    store(pool, a, "r1", [0])
+    commit(pool, a, "r2", 0)
+    commit(pool, a, "r3", 0)
+    assert load(pool, a, "r3", 0)
+    assert pins(a) == {key(0): 2}
+
+    pool.complete_load(a, [key(0)])
+    assert pins(a) == {key(0): 1}, "one pin is left"
+    assert a.loads == {}, "and it is not a load pin"
+    assert a.commits, "it is the commit the load did not take"
+    check(pool)
+
+
+def test_a_commit_lease_ends_and_the_sweep_starts_a_reclaim(pool, a):
+    store(pool, a, "r1", [0])
+    commit(pool, a, "r2", 0)
+
+    pool.sweep(clock.now + LEASE_SECONDS - 1)
+    assert pool.reclaims == [], "the lease has not ended"
+
+    pool.sweep(clock.now + LEASE_SECONDS)
+    assert pool.reclaims == [("engine-a", _commit_call_ids["engine-a", "r2"])]
+    assert a.commits, "a reclaim asks; it does not free"
+    check(pool)
+
+
+def test_a_reclaim_answered_with_a_release_frees_the_pins(pool, a):
+    store(pool, a, "r1", [0])
+    commit(pool, a, "r2", 0)
+    pool.sweep(clock.now + LEASE_SECONDS)
+    assert pool.reclaims
+
+    release(pool, a, "r2")
+    assert pins(a) == {}
+    check(pool)
+
+
+def test_an_unanswered_reclaim_frees_the_pins_at_the_transfer_timeout(pool, a):
+    store(pool, a, "r1", [0])
+    commit(pool, a, "r2", 0)
+    sent_at = clock.now + LEASE_SECONDS
+    pool.sweep(sent_at)
+    assert a.commits
+
+    # Just short of the timeout: still held.
+    pool.sweep(sent_at + TRANSFER_TIMEOUT_SECONDS - 1)
+    assert a.commits, "a copy may still be on its way"
+
+    pool.sweep(sent_at + TRANSFER_TIMEOUT_SECONDS)
+    assert a.commits == {}, "the engine is hung or dead"
+    assert pins(a) == {}
+    check(pool)
+
+
+def test_a_load_that_never_completes_is_freed_at_the_transfer_timeout(pool, a):
+    store(pool, a, "r1", [0])
+    commit(pool, a, "r2", 0)
+    load(pool, a, "r2", 0)
+    started_at = clock.now
+
+    pool.sweep(started_at + TRANSFER_TIMEOUT_SECONDS - 1)
+    assert a.loads, "a copy may still be reading"
+
+    pool.sweep(started_at + TRANSFER_TIMEOUT_SECONDS)
+    assert a.loads == {}
+    check(pool)
+
+
+def test_a_completion_with_no_load_pin_changes_nothing(pool, a):
+    store(pool, a, "r1", [0])
+    pool.complete_load(a, [key(0)])
+    assert a.loads == {}
+    check(pool)
+
+
+def test_a_detected_disconnect_frees_nothing_until_the_transfer_timeout(pool, a):
+    """Asserted on vLLM's ref_cnt, not on the server's records: the chunks must stay
+    pinned until no copy can be using them."""
+    store(pool, a, "r1", [0])
+    commit(pool, a, "r2", 0)
+    load(pool, a, "r2", 0)
+
+    pool.disconnect_client("engine-a", clock.now)
+    assert "engine-a" not in pool.clients
+    assert any_pins(pool), "the records moved, not freed"
+    assert stats(pool, a)["num_pinned_chunks"] == 1, "vLLM still counts the pins"
+
+    pool.sweep(clock.now + TRANSFER_TIMEOUT_SECONDS - 1)
+    assert stats(pool, a)["num_pinned_chunks"] == 1
+
+    pool.sweep(clock.now + TRANSFER_TIMEOUT_SECONDS)
+    assert not any_pins(pool)
+    assert stats(pool, a)["num_pinned_chunks"] == 0, "vLLM released them"
+    check(pool)
+
+
+def test_a_detached_load_pin_keeps_the_loads_own_expiry(pool, a):
+    """A load started before the disconnect is freed a transfer timeout after it
+    started, not after the disconnect."""
+    store(pool, a, "r1", [0])
+    commit(pool, a, "r2", 0)
+    load(pool, a, "r2", 0)
+    started_at = clock.now
+
+    pool.disconnect_client("engine-a", started_at + TRANSFER_TIMEOUT_SECONDS / 2)
+    assert stats(pool, a)["num_pinned_chunks"] == 1
+
+    pool.sweep(started_at + TRANSFER_TIMEOUT_SECONDS - 1)
+    assert stats(pool, a)["num_pinned_chunks"] == 1, "the copy may still be reading"
+
+    pool.sweep(started_at + TRANSFER_TIMEOUT_SECONDS)
+    assert stats(pool, a)["num_pinned_chunks"] == 0, "the load's own timeout, not the disconnect's"
+    check(pool)
+
+
+def test_a_departed_client_is_never_reclaimed_and_is_dropped_once_freed(pool, a):
+    """A departed client cannot answer a Reclaim, so none is sent. A commit whose
+    Reclaim went out before the disconnect is held a full transfer timeout from the
+    disconnect, since its PrepareLoad may have been lost with the connection."""
+    store(pool, a, "r1", [0, 1])
+    commit(pool, a, "r2", 0)
+    pool.sweep(clock.now + LEASE_SECONDS)  # reclaims r2's commit
+    assert pool.reclaims
+    commit(pool, a, "r3", 1)
+    disconnected_at = clock.now + LEASE_SECONDS + 1
+    pool.disconnect_client("engine-a", disconnected_at)
+    assert pool.departed == [a]
+
+    pool.sweep(disconnected_at + LEASE_SECONDS)
+    assert pool.reclaims == [], "r3's lease ended, but a departed client is not asked"
+    pool.sweep(disconnected_at + TRANSFER_TIMEOUT_SECONDS - 1)
+    assert stats(pool, a)["num_pinned_chunks"] == 2, "both commits are held from the disconnect"
+
+    pool.sweep(disconnected_at + TRANSFER_TIMEOUT_SECONDS)
+    assert stats(pool, a)["num_pinned_chunks"] == 0
+    assert pool.departed == [], "a departed client holding nothing is forgotten"
+    check(pool)
+
+
+def test_a_store_lease_ends_and_the_sweep_starts_a_reclaim(pool, a):
+    """A reservation is reclaimed by the call that made it, like a commit."""
+    reserve(pool, a, "r1", [0], store_call_id=7)
+
+    pool.sweep(clock.now + LEASE_SECONDS - 1)
+    assert pool.reclaims == [], "the lease has not ended"
+
+    pool.sweep(clock.now + LEASE_SECONDS)
+    assert pool.reclaims == [("engine-a", 7)]
+    assert set(a.writes) == {key(0)}, "a reclaim asks; it does not free"
+    check(pool)
+
+
+def test_an_unanswered_store_reclaim_fails_the_writes_under_their_trigger(pool, a):
+    reserve(pool, a, "r1", [0], store_call_id=7, trigger="on_handoff")
+    sent_at = clock.now + LEASE_SECONDS
+    pool.sweep(sent_at)
+    assert a.writes
+
+    pool.sweep(sent_at + TRANSFER_TIMEOUT_SECONDS - 1)
+    assert a.writes, "a copy may still be writing"
+
+    pool.sweep(sent_at + TRANSFER_TIMEOUT_SECONDS)
+    assert a.writes == {}
+    assert a.stores == {}
+    check(pool)
+
+
+def test_a_departed_clients_write_fails_under_its_own_trigger(pool, a):
+    """The trigger a departed client's reservation carried has to survive it: a
+    handoff store must not be failed as a compute store."""
+    calls: list[tuple[str, list[bytes]]] = []
+    real = pool.manager.complete_store
+
+    def spy(keys, context, *, trigger, success):
+        calls.append((trigger.name, list(keys)))
+        return real(keys, context, trigger=trigger, success=success)
+
+    reserve(pool, a, "r1", [0], store_call_id=7, trigger="on_handoff")
+    pool.disconnect_client("engine-a", clock.now)
+    pool.manager.complete_store = spy
+    try:
+        pool.sweep(clock.now + TRANSFER_TIMEOUT_SECONDS)
+    finally:
+        pool.manager.complete_store = real
+
+    assert pool.departed == []
+    assert calls == [("ON_HANDOFF", [key(0)])], "the manager is told the trigger, not a default"
+    check(pool)

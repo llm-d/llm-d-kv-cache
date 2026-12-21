@@ -217,6 +217,22 @@ class UnknownClient(_Call):
     """The sender has not attached to this pool server."""
 
 
+class Reclaim(_Call):
+    """The server asks the client for what one of its calls holds: the pins of a
+    ``CommitHits`` that no load took, or the chunks a ``PrepareStore`` reserved that
+    were not copied into. The client answers by releasing the call, if it has not
+    handed its chunk ids to the engine, and otherwise leaves it: the load or the copy
+    is under way, and frees the pins when it completes. A call the client does not
+    hold is answered by releasing it, so the server frees it too.
+
+    The only message the server starts. It carries the ``call_id`` of the call it
+    asks about, so a client matches it to its own submissions rather than to the
+    replies it awaits."""
+
+    call_id: int
+    """The call id of the ``CommitHits`` or ``PrepareStore`` to reclaim."""
+
+
 # --- What each side decodes -------------------------------------------------
 
 Request = Attach | Lookup | CommitHits | PrepareStore
@@ -228,5 +244,5 @@ Notice = PrepareLoad | CompleteTransfers | RequestFinished | Release | Leave
 ToServer = Request | Notice
 """Every message the pool server receives."""
 
-FromServer = AttachOk | Refused | LookupOk | Committed | NotCommitted | StoreSpec | NoSpace | UnknownClient
+FromServer = AttachOk | Refused | LookupOk | Committed | NotCommitted | StoreSpec | NoSpace | UnknownClient | Reclaim
 """Every message an engine process receives."""

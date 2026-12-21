@@ -59,6 +59,20 @@ def parse_args(argv: list[str] | None = None) -> tuple[ServerConfig, str]:
         "e.g. my_package.my_policy.",
     )
     parser.add_argument(
+        "--lease-seconds",
+        type=float,
+        default=30.0,
+        help="How long a commit or store reservation is held before the server asks the client for it "
+        "with Reclaim (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--transfer-timeout-seconds",
+        type=float,
+        default=300.0,
+        help="How long a chunk is held for a copy that may still be running: a load, a write, or an "
+        "unanswered reclaim (default: %(default)s). Must be at least --lease-seconds.",
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -73,6 +87,8 @@ def parse_args(argv: list[str] | None = None) -> tuple[ServerConfig, str]:
             kv_bytes_per_chunk=args.kv_bytes_per_chunk,
             cache_policy=args.cache_policy,
             cache_policy_module_path=args.cache_policy_module_path,
+            lease_seconds=args.lease_seconds,
+            transfer_timeout_seconds=args.transfer_timeout_seconds,
         )
     except ValueError as e:
         parser.error(str(e))

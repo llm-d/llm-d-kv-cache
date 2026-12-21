@@ -34,6 +34,13 @@ class ServerConfig:
     """vLLM's cache policy for the pool, by name."""
     cache_policy_module_path: str | None = None
     """Module to load ``cache_policy`` from when it is not one of vLLM's built-in policies."""
+    lease_seconds: float = 30.0
+    """How long a commit or a store reservation is held before the server asks the
+    client for it with ``Reclaim``."""
+    transfer_timeout_seconds: float = 300.0
+    """How long a chunk is held for a copy that may be running. A load, a write, or an
+    unanswered reclaim still open after this belongs to an engine that is hung or dead,
+    whether or not the server noticed, so the server frees it on its own."""
 
     def __post_init__(self) -> None:
         # vLLM's region maps whole pages per chunk.
@@ -44,6 +51,13 @@ class ServerConfig:
             )
         if self.pool_bytes < self.kv_bytes_per_chunk:
             raise ValueError(f"a pool of {self.pool_bytes} bytes holds no chunk of {self.kv_bytes_per_chunk} bytes")
+        if self.lease_seconds <= 0:
+            raise ValueError(f"the lease must last some time, not {self.lease_seconds} seconds")
+        if self.transfer_timeout_seconds < self.lease_seconds:
+            raise ValueError(
+                f"the transfer timeout ({self.transfer_timeout_seconds} s) must be at least the lease "
+                f"({self.lease_seconds} s): it bounds a copy, which a lease does not"
+            )
 
     @property
     def num_chunks(self) -> int:

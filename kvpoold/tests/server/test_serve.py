@@ -16,6 +16,7 @@
 
 from kvpoold.api.v1 import (
     CommitHits,
+    Committed,
     CompletedTransfer,
     CompleteTransfers,
     Leave,
@@ -34,7 +35,7 @@ from kvpoold.api.v1 import (
 from .conftest import POOL_CHUNKS
 from .fake_engine import FakeEngineProcess, key
 from .helpers import barrier, commit, lookup, store
-from .invariants import stats
+from .invariants import check, stats
 
 
 def read_stats(tier, process: FakeEngineProcess, client_id: str = "engine-a") -> dict[str, int]:
@@ -231,3 +232,53 @@ def test_a_request_the_server_fails_to_serve_is_refused(tier, engine, monkeypatc
     # The server goes on serving.
     monkeypatch.undo()
     assert isinstance(scheduler.call(Lookup, req_id="r2", key=key(0)), LookupOk)
+
+
+def test_a_commit_whose_lease_ends_is_reclaimed_over_the_socket(tier, engine, server_clock):
+    """The sweep's Reclaim reaches the engine's own connection, naming the commit's
+    call id, so the client can answer it."""
+    process = engine()
+    store(process, "r1", [0])
+    reply = commit(process, "r2", [0])
+    assert reply is not None
+
+    # Time moves past the lease and well short of the transfer timeout, so only the
+    # lease has ended: the sweep starts a Reclaim and frees nothing.
+    server_clock.advance(tier.server.config.lease_seconds + 1)
+    barrier(process)
+
+    assert len(process.reclaims) == 1, "one Reclaim, for the commit"
+    assert process.reclaims[0].call_id == reply.call_id, "it names the CommitHits it asks about"
+
+
+def test_a_scheduler_attaching_again_under_its_id_starts_a_new_session(tier, engine):
+    """The new session numbers its calls from the start, so its call ids would
+    collide with the earlier session's records. Those are held as a departed
+    client's instead, still pinning their chunks, and the new session starts empty."""
+    first = engine()
+    store(first, "r1", [0])
+    earlier = commit(first, "r2", [0])
+    assert earlier is not None
+
+    second = engine()  # the same engine id, from a restarted scheduler
+    # Its numbering starts over, so it reaches the earlier commit's call id.
+    later = second.request(CommitHits(call_id=earlier.call_id, req_id="r2", keys=[key(0)]))
+    assert isinstance(later, Committed)
+    barrier(second)
+
+    pool = tier.server.pool
+    [departed] = pool.departed
+    assert list(departed.commits) == [earlier.call_id], "the earlier commit is held, not overwritten"
+    assert list(pool.clients["engine-a"].commits) == [later.call_id]
+    check(pool)
+
+
+def test_a_sweep_that_fails_does_not_stop_the_server(tier, engine, server_clock, monkeypatch):
+    scheduler = engine()
+
+    def fail(now):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(tier.server.pool, "sweep", fail)
+    server_clock.advance(tier.server.config.lease_seconds)
+    assert lookup(scheduler, "r1", 0) == "miss", "the server goes on serving"

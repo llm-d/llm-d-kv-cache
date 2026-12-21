@@ -72,6 +72,8 @@ kvpoold \
 | `--region-dir` | required | Directory for the region's files (`kvpoold.mmap*`). The server removes them at start. |
 | `--cache-policy` | `lru` | vLLM's cache policy for the pool: `lru` or `arc`. |
 | `--cache-policy-module-path` | none | Module to load `--cache-policy` from when it is not built into vLLM. |
+| `--lease-seconds` | `30` | How long a commit or store reservation is held before the server asks its client for it with `Reclaim`. |
+| `--transfer-timeout-seconds` | `300` | How long a chunk is held for a copy that may still be running: a load, a write, or an unanswered reclaim. Must be at least `--lease-seconds`. |
 | `--log-level` | `INFO` | Level of the server's log. |
 
 SIGTERM and SIGINT stop the server.

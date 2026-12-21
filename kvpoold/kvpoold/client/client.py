@@ -233,6 +233,15 @@ class KVPooldClient:
         """Each request's current commit."""
         self._stores: dict[str, _Store] = {}
         """Each request's store that waits for the engine's next offer."""
+        self._reclaimed: set[str] = set()
+        """The requests whose commit the server reclaimed before the engine used it.
+        The next ``commit_hits`` for one refuses, so vLLM recomputes the tokens
+        rather than wait for pins on chunks the server has freed."""
+        self._hands_out: dict[int, set[OffloadKey]] = {}
+        """Each store whose plan went to the engine, by the call id of its
+        ``PrepareStore``, to the keys the engine copies. A ``Reclaim`` of one of these
+        is left alone: a worker may still be writing its chunks, and only
+        ``CompleteTransfers``, or the server's transfer timeout, may free them."""
 
     @property
     def attached(self) -> bool:
@@ -314,6 +323,11 @@ class KVPooldClient:
         keys = list(keys)
         if not keys:
             self._drop_commit(req_id)
+            return False
+        if req_id in self._reclaimed:
+            # The server freed this request's chunks, so its tokens are computed
+            # again. One answer is enough: a later commit may ask afresh.
+            self._reclaimed.discard(req_id)
             return False
         commit = self._commits.get(req_id)
         if commit is not None and commit.answers(keys):
@@ -416,6 +430,8 @@ class KVPooldClient:
                 # If got reply from server:
                 del self._stores[req_id]
                 if isinstance(reply, StoreSpec):
+                    if reply.keys_to_store:
+                        self._hands_out[store.submission.call_id] = set(reply.keys_to_store)
                     added = [key for key in keys if key not in store.candidates]
                     return StorePlan(
                         keys_to_store=reply.keys_to_store,
@@ -456,6 +472,9 @@ class KVPooldClient:
             self._detach()
             return None
         if isinstance(reply, StoreSpec):
+            # A plan that stores nothing is never completed, so it is not kept.
+            if reply.keys_to_store:
+                self._hands_out[reply.call_id] = set(reply.keys_to_store)
             return StorePlan(
                 keys_to_store=reply.keys_to_store, chunk_ids=reply.chunk_ids, keys_to_retry=reply.keys_to_retry
             )
@@ -466,9 +485,18 @@ class KVPooldClient:
     # --- Completions -------------------------------------------------------------
 
     def complete_transfers(self, transfers: Sequence[CompletedTransfer]) -> None:
-        """Tell the server which jobs the workers finished, in one notice."""
-        if transfers:
-            self._session.notify(CompleteTransfers(transfers=list(transfers)))
+        """Tell the server which jobs the workers finished, in one notice, and
+        forget the stores they finished, since their chunks are the server's now."""
+        if not transfers:
+            return
+        for transfer in transfers:
+            if transfer.store:
+                for call_id, keys in list(self._hands_out.items()):
+                    if keys.issuperset(transfer.keys):
+                        keys -= set(transfer.keys)
+                        if not keys:
+                            del self._hands_out[call_id]
+        self._session.notify(CompleteTransfers(transfers=list(transfers)))
 
     # --- Requests and lifetime ----------------------------------------------------
 
@@ -482,6 +510,7 @@ class KVPooldClient:
         """Forget the request, release its commit and store, and tell the server it
         finished."""
         self._lookups.pop(req_id, None)
+        self._reclaimed.discard(req_id)
         self._drop_commit(req_id)
         self._drop_store(req_id)
         self._session.notify(RequestFinished(req_id=req_id))
@@ -514,7 +543,53 @@ class KVPooldClient:
         """Apply the replies that arrived, and return whether the client is attached."""
         if self._attached:
             self._collect()
+            self._answer_reclaims()
         return self._attached
+
+    def _answer_reclaims(self) -> None:
+        """Answer each ``Reclaim`` the server sent, for the call it names."""
+        for reclaim in self._session.take_reclaims():
+            self._answer_reclaim(reclaim.call_id)
+
+    def _answer_reclaim(self, call_id: int) -> None:
+        """Answer one ``Reclaim``, naming a ``CommitHits`` or a ``PrepareStore``.
+
+        A call the client has not handed to the engine is released, and its request
+        marked stale, so the server frees what it holds and the engine stops using
+        what it freed: the next ``commit_hits`` for the request refuses, so vLLM
+        recomputes the tokens rather than load chunk ids the server has freed, and a
+        pending store offer is dropped so its chunk ids are never handed out.
+
+        A call already in use is left alone, since a copy may still be reading or
+        writing its chunks: a commit the engine is loading keeps its pins until its
+        completion, and a store whose plan went to the engine keeps its chunks until
+        ``CompleteTransfers`` reports its keys. If such a call is never completed, the
+        server frees it at the transfer timeout.
+        """
+        for req_id, commit in self._commits.items():
+            if commit.submission.call_id == call_id:
+                if commit.loaded:
+                    # The engine already has the chunk ids and is loading them.
+                    return
+                logger.debug("Dropped commit %s at the server's request", req_id)
+                del self._commits[req_id]
+                self._reclaimed.add(req_id)
+                self._session.notify(Release(call_id=call_id))
+                return
+        for req_id, store in self._stores.items():
+            if store.submission.call_id == call_id:
+                logger.debug("Dropped the store of %s at the server's request", req_id)
+                del self._stores[req_id]
+                self._session.notify(Release(call_id=call_id))
+                return
+        if call_id in self._hands_out:
+            # A worker may still be writing these chunks; its completion, or the
+            # server's transfer timeout, frees them.
+            logger.debug("Kept store %d: the engine is copying its chunks", call_id)
+            return
+        # A call the client gave up on, or already replaced: the server holds what
+        # this client can no longer name.
+        self._session.notify(Release(call_id=call_id))
 
     def _collect(self) -> None:
         """Put each reply that arrived on its submission. A missing reply, or
@@ -552,6 +627,7 @@ class KVPooldClient:
         self._lookups.clear()
         self._commits.clear()
         self._stores.clear()
+        self._hands_out.clear()
         if self._attached:
             logger.warning(
                 "Serving without the shared CPU pool: the pool server did not answer or does not know this engine"

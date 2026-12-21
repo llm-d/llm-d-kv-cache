@@ -15,6 +15,7 @@
 """A pool server serving in a background thread, for the tests that talk to one."""
 
 import threading
+from collections.abc import Callable
 
 from kvpoold.server.app import KVPooldServer
 from kvpoold.server.config import ServerConfig
@@ -24,9 +25,9 @@ POLL_MS = 2
 
 
 class RunningTier:
-    def __init__(self, config: ServerConfig) -> None:
+    def __init__(self, config: ServerConfig, clock: Callable[[], float] | None = None) -> None:
         self.address = config.address
-        self.server = KVPooldServer(config)
+        self.server = KVPooldServer(config, **({} if clock is None else {"clock": clock}))
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self.server.serve, args=(self._stop, POLL_MS), daemon=True)
         self._thread.start()

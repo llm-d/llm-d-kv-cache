@@ -20,7 +20,7 @@ import zmq
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.kv_offload.base import make_offload_key
 
-from kvpoold.api.v1 import PROTOCOL_VERSION, Attach, FromServer
+from kvpoold.api.v1 import PROTOCOL_VERSION, Attach, FromServer, Reclaim
 
 KV_BYTES_PER_CHUNK = 1 << 20
 
@@ -39,6 +39,8 @@ class FakeEngineProcess:
         self._encoder = msgspec.msgpack.Encoder()
         self._decoder = msgspec.msgpack.Decoder(FromServer)
         self._next_call_id = 1
+        self.reclaims: list[Reclaim] = []
+        """The ``Reclaim`` messages the server started, in the order they arrived."""
 
     def next_call_id(self) -> int:
         call_id = self._next_call_id
@@ -61,9 +63,15 @@ class FakeEngineProcess:
         return self._decoder.decode(payload)
 
     def request(self, message):
-        """Send a request and return its reply."""
+        """Send a request and return its reply.
+
+        A ``Reclaim`` may arrive first, since the server starts it rather than
+        answering with it: it is kept in ``reclaims`` and the reply read after."""
         self.send(message)
         reply = self.receive()
+        while isinstance(reply, Reclaim):
+            self.reclaims.append(reply)
+            reply = self.receive()
         assert reply.call_id == message.call_id
         return reply
 

@@ -18,7 +18,7 @@ from kvpoold.server.config import ServerConfig
 
 from ..serving import RunningTier
 from .fake_engine import KV_BYTES_PER_CHUNK, FakeEngineProcess
-from .helpers import attach_scheduler
+from .helpers import Clock, attach_scheduler
 
 POOL_CHUNKS = 8
 
@@ -35,12 +35,20 @@ def server_config(region_dir, **fields) -> ServerConfig:
 
 
 @pytest.fixture
-def start_tier(tmp_path):
-    """Starts pool servers on one region directory, stopped after the test."""
+def server_clock() -> Clock:
+    """The time every server this test starts reads. A test moves it to reach a lease
+    or a transfer timeout without touching the running server's state."""
+    return Clock()
+
+
+@pytest.fixture
+def start_tier(tmp_path, server_clock):
+    """Starts pool servers on one region directory, stopped after the test. Each reads
+    ``clock``, so a test controls time from outside the server's own thread."""
     started: list[RunningTier] = []
 
     def start(**fields) -> RunningTier:
-        tier = RunningTier(server_config(tmp_path, **fields))
+        tier = RunningTier(server_config(tmp_path, **fields), server_clock)
         started.append(tier)
         return tier
 

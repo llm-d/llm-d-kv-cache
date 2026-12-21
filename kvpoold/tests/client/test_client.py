@@ -41,6 +41,7 @@ from kvpoold.api.v1 import (
     OffloadKey,
     PrepareLoad,
     PrepareStore,
+    Reclaim,
     Refused,
     Release,
     Request,
@@ -85,6 +86,8 @@ class FakeServer:
         self.handler: Callable[[Request], FromServer | None] = serve_everything
         """Returns the reply to a request, or None to leave it unanswered."""
         self.received: list[ToServer] = []
+        self._peer: bytes | None = None
+        """The client's routing id, once it has sent something."""
         self._ctx = zmq.Context()
         try:
             self._router = self._ctx.socket(zmq.ROUTER)
@@ -104,12 +107,18 @@ class FakeServer:
             if not self._router.poll(1, zmq.POLLIN):
                 continue
             identity, _, payload = self._router.recv_multipart()
+            self._peer = identity
             message = self._decoder.decode(payload)
             self.received.append(message)
             if isinstance(message, Request):
                 reply = self.handler(message)
                 if reply is not None:
                     self._router.send_multipart([identity, b"", self._encoder.encode(reply)])
+
+    def start(self, message: FromServer) -> None:
+        """Send a message the server starts, rather than one replying to a request."""
+        assert self._peer is not None, "the client has sent nothing yet"
+        self._router.send_multipart([self._peer, b"", self._encoder.encode(message)])
 
     def sent(self, message_type: type) -> list:
         """The messages of ``message_type`` received so far."""
@@ -786,3 +795,93 @@ def test_closing_a_worker_sends_no_leave(server, make_client):
     client.attach(rank=0)
     client.close()
     assert server.of_type(Leave, timeout_s=0.3) == []
+
+
+# --- Reclaim ----------------------------------------------------------------------
+
+
+def test_a_reclaim_of_a_commit_the_engine_never_loaded_is_released(server, scheduler):
+    """The server asks for a commit the engine has not handed to a copy, so the
+    client releases it and the server frees the pins."""
+    assert scheduler.commit_hits("r1", [KEY_A])
+    scheduler.lookup("r1", KEY_A)  # take the commit's reply
+    [committed] = server.of_type(CommitHits)
+
+    server.start(Reclaim(call_id=committed.call_id))
+    # The client reads the Reclaim on a call of its own, so keep making them until
+    # it has answered: the Reclaim crosses the socket in between.
+    for _ in range(200):
+        scheduler.lookup("r2", KEY_B)
+        released = server.sent(Release)
+        if released:
+            break
+    assert [r.call_id for r in released] == [committed.call_id]
+
+    # The commit is stale, not reusable: vLLM computes the tokens instead of
+    # loading chunk ids the server has already freed.
+    assert not scheduler.commit_hits("r1", [KEY_A]), "a released commit is not reused"
+    assert server.sent(Release) == [released[0]], "and it is not released a second time"
+
+
+def test_a_reclaim_of_a_commit_the_engine_is_loading_is_left_alone(server, scheduler):
+    """A commit the engine already handed to a copy keeps its pins: the copy reads
+    the chunk, and its completion frees them."""
+    assert scheduler.commit_hits("r1", [KEY_A])
+    # Keep asking until the commit's reply has arrived and pinned the key.
+    for _ in range(200):
+        if scheduler.lookup("r1", KEY_A) == "hit":
+            break
+    [committed] = server.of_type(CommitHits)
+    scheduler.prepare_load("r1", [KEY_A], [0])
+
+    server.start(Reclaim(call_id=committed.call_id))
+    # Keep the client busy so it reads the Reclaim, and check it answers nothing.
+    for _ in range(200):
+        scheduler.lookup("r2", KEY_B)
+    assert server.sent(Release) == []
+
+
+def test_a_reclaim_of_a_pending_store_drops_it_so_the_next_offer_is_sent(server, scheduler):
+    """A deferrable store's reply has not been used when the server reclaims it, so
+    the client must not hand the engine its chunk ids: the next offer goes to the
+    server again, which no longer holds those chunks."""
+    assert scheduler.prepare_store("r1", [KEY_A], [0], [0], "on_compute", deferrable=True) is not None
+    [sent] = server.of_type(PrepareStore)
+
+    server.start(Reclaim(call_id=sent.call_id))
+    for _ in range(200):
+        scheduler.lookup("r2", KEY_B)  # a call, so the Reclaim is read
+        if server.sent(Release):
+            break
+
+    assert [r.call_id for r in server.sent(Release)] == [sent.call_id]
+    before = len(server.sent(PrepareStore))
+    # The next offer is a fresh one: the dropped reply's chunk ids are not handed
+    # out, and the server reserves again.
+    assert scheduler.prepare_store("r1", [KEY_A], [0], [0], "on_compute", deferrable=True) is not None
+    assert len(server.of_type(PrepareStore, count=before + 1)) == before + 1, "the offer is sent again"
+
+
+def test_a_reclaim_of_a_store_already_handed_to_the_engine_is_not_released(server, scheduler):
+    """A worker may still be writing the chunks of a store whose plan went to the
+    engine, so the client leaves the reservation alone: its completion, or the
+    server's transfer timeout, frees it. Releasing here would let the server hand a
+    chunk to another store while the worker writes into it."""
+    plan = scheduler.prepare_store("r1", [KEY_A], [0], [0], "on_compute")
+    assert plan is not None and plan.keys_to_store
+    [sent] = server.of_type(PrepareStore)
+
+    server.start(Reclaim(call_id=sent.call_id))
+    for _ in range(200):
+        scheduler.lookup("r2", KEY_B)
+    assert server.sent(Release) == [], "the store is in use"
+
+    # Its completion ends the reservation, and then a reclaim is released.
+    scheduler.complete_transfers([CompletedTransfer(keys=plan.keys_to_store, store=True, success=True)])
+    server.of_type(CompleteTransfers)
+    server.start(Reclaim(call_id=sent.call_id))
+    for _ in range(200):
+        scheduler.lookup("r3", KEY_A)
+        if server.sent(Release):
+            break
+    assert [r.call_id for r in server.sent(Release)] == [sent.call_id]
