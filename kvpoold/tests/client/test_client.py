@@ -714,6 +714,34 @@ def test_no_transfers_send_no_notice(server, scheduler):
 # --- Detaching -------------------------------------------------------------------
 
 
+def test_a_submission_whose_deadline_passed_is_reported_to_take_replies(server, make_client):
+    """``take_replies`` is the only place a submission is given up on: a ``call`` that
+    times out past a submission's deadline leaves it for ``take_replies`` to settle
+    as None."""
+    client = make_client(submit_timeout_ms=20)
+    assert client.attach(rank=None) == REGION
+    server.handler = lambda m: None
+    assert client.lookup("req-1", KEY_A) == "retry"
+    lookup = server.of_type(Lookup)[0]
+    # A call that times out after the lookup's deadline: nothing gives the lookup up
+    # in passing, so take_replies still reports it.
+    assert client._session.call(Lookup, timeout_ms=100, req_id="barrier", key=KEY_B)[1] is None
+    assert client._session.take_replies() == {lookup.call_id: None}
+
+
+def test_a_submission_is_given_up_on_within_its_own_timeout(server, make_client):
+    """Submissions are given up on in submit order, each once its own deadline passes:
+    a shorter timeout submitted first is settled while a later, longer one waits."""
+    client = make_client()
+    assert client.attach(rank=None) == REGION
+    server.handler = lambda m: None
+    short = client._session.submit(Lookup, timeout_ms=20, req_id="short", key=KEY_A)
+    long = client._session.submit(Lookup, timeout_ms=5000, req_id="long", key=KEY_B)
+    time.sleep(0.1)  # past the short deadline only
+    assert client._session.take_replies() == {short: None}
+    assert long not in client._session.take_replies()
+
+
 @pytest.mark.parametrize(
     "answer, submit_timeout_ms",
     [
