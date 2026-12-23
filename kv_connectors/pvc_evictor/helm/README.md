@@ -142,6 +142,7 @@ kubectl get pod <pod-name> -n <namespace> -o jsonpath='{.spec.containers[0].secu
 | `config.fileQueueMinSize` | Pre-fill queue size when deletion is OFF | `1000` |
 | `config.deletionBatchSize` | Files per deletion batch | `100` |
 | `config.fileAccessTimeThresholdMinutes` | Skip files accessed within N minutes | `60` |
+| `config.deleterStallTimeoutSeconds` | Replace the deleter once when one `stat` or `unlink` runs longer than this; `0` disables | `300` |
 | `config.dryRun` | Enable dry-run mode (no actual deletions) | `false` |
 | `config.logLevel` | Log level (DEBUG, INFO, WARNING, ERROR) | `INFO` |
 

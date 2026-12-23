@@ -39,6 +39,9 @@ class FakeProcess:
     def terminate(self):
         self.alive = False
 
+    def kill(self):
+        self.alive = False
+
 
 class BusyResultQueue:
     """Result queue that always has a message, like during active deletion."""
@@ -104,3 +107,43 @@ def test_children_that_exit_for_shutdown_are_not_restarted(tmp_path, monkeypatch
 
     started = [p.name for p in FakeProcess.instances]
     assert len(started) == 5, f"restarted during shutdown: {started}"
+
+
+class StallingResultQueue:
+    """By the first result, the deleter's current unlink has run for ten minutes."""
+
+    def __init__(self, evictor, max_messages):
+        self.evictor = evictor
+        self.remaining = max_messages
+        self.stalled = False
+
+    def get(self, timeout=None):
+        if not self.stalled:
+            self.stalled = True
+            self.evictor.deleter_watch.begin("/kv/stuck.bin")
+            self.evictor.deleter_watch._started.value -= 600
+        self.remaining -= 1
+        if self.remaining <= 0:
+            self.evictor.running = False
+        return ("progress", 100, 1024)
+
+
+def test_stalled_deleter_is_replaced_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("PVC_MOUNT_PATH", str(tmp_path))
+    monkeypatch.setenv("NUM_CRAWLER_PROCESSES", "1")
+    monkeypatch.setenv("ENABLE_DIR_CLEANUP", "false")
+    monkeypatch.setenv("DELETER_STALL_TIMEOUT_SECONDS", "300")
+    monkeypatch.setattr(evictor_module.signal, "signal", lambda *_: None)
+    evictor = evictor_module.PVCEvictor(Config.from_env())
+
+    FakeProcess.instances = []
+    monkeypatch.setattr(evictor_module.multiprocessing, "Process", FakeProcess)
+    monkeypatch.setattr(evictor_module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(evictor_module, "PROCESS_HEALTH_CHECK_INTERVAL_SECONDS", 0.0)
+    evictor.result_queue = StallingResultQueue(evictor, max_messages=5)
+
+    evictor.run()
+
+    deleters = [p for p in FakeProcess.instances if p.name.startswith("Deleter")]
+    assert len(deleters) == 2, "stalled deleter was not replaced exactly once"
+    assert deleters[1].args[-1] is evictor.deleter_watch

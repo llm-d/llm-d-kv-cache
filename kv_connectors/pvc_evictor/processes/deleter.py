@@ -13,6 +13,7 @@ from typing import Any
 
 from config import DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES
 from utils.file_age import is_recently_accessed
+from utils.stall import OpWatch, watched
 from utils.system import setup_logging
 
 # Constants for timing
@@ -89,6 +90,7 @@ def delete_batch(
     folder_queue: Any = None,
     *,
     file_access_time_threshold_minutes: float = DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES,
+    op_watch: OpWatch | None = None,
 ) -> tuple[int, int, list[str]]:
     """
     Delete a batch of files with os.unlink.
@@ -97,6 +99,9 @@ def delete_batch(
 
     On success, the parent directory of each deleted file is offered to
     folder_queue (if provided) so the folder cleaner can reap it once empty.
+
+    Each stat and unlink is recorded on op_watch (if provided) so the main
+    process can tell a call that never returns from an idle deleter.
 
     Returns: (files_deleted, bytes_freed, deleted_paths)
     """
@@ -113,7 +118,7 @@ def delete_batch(
     # reporting accurate atime.
     for path_str in file_paths:
         try:
-            stat = os.stat(path_str)
+            stat = watched(op_watch, path_str, os.stat)
         except OSError:
             continue
         if is_recently_accessed(stat.st_atime, now, access_time_threshold_seconds):
@@ -123,7 +128,7 @@ def delete_batch(
         if dry_run:
             continue
         try:
-            os.unlink(path_str)
+            watched(op_watch, path_str, os.unlink)
         except FileNotFoundError:
             continue
         except OSError as e:
@@ -165,6 +170,7 @@ def delete_file_batch(
     cache_path=None,
     *,
     file_access_time_threshold_minutes: float = DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES,
+    op_watch: OpWatch | None = None,
 ) -> tuple[int, int, float]:
     """
     Process a batch of files for deletion and report progress to main process.
@@ -178,6 +184,7 @@ def delete_file_batch(
         logger,
         folder_queue=folder_queue,
         file_access_time_threshold_minutes=file_access_time_threshold_minutes,
+        op_watch=op_watch,
     )
 
     if deleted_paths and event_publisher is not None and cache_path is not None:
@@ -216,6 +223,7 @@ def deleter_process(
     result_queue: multiprocessing.Queue,
     shutdown_event: multiprocessing.Event,
     folder_queue: Any = None,
+    op_watch: OpWatch | None = None,
 ):
     """
     Deleter process (P(N+2)): Deletes files (when deletion_event is set) from queue in batches.
@@ -287,6 +295,7 @@ def deleter_process(
                                 event_publisher,
                                 cache_path,
                                 file_access_time_threshold_minutes=file_access_time_threshold_minutes,
+                                op_watch=op_watch,
                             )
                             current_batch = []
 
@@ -326,6 +335,7 @@ def deleter_process(
                             event_publisher,
                             cache_path,
                             file_access_time_threshold_minutes=file_access_time_threshold_minutes,
+                            op_watch=op_watch,
                         )
                         current_batch = []
                         last_batch_check_time = current_time
@@ -360,6 +370,7 @@ def deleter_process(
                 event_publisher,
                 cache_path,
                 file_access_time_threshold_minutes=file_access_time_threshold_minutes,
+                op_watch=op_watch,
             )
 
     except Exception as e:

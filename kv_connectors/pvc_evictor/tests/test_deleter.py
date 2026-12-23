@@ -571,3 +571,56 @@ def test_delete_batch_reports_only_files_actually_deleted(tmp_path, monkeypatch)
     assert (deleted, freed) == (2, 10)
     assert sorted(os.path.basename(p) for p in paths) == ["a.bin", "c.bin"]
     assert os.path.exists(files[1])
+
+
+# -- stall watch tests --
+
+
+def _cold_file(path: Path) -> str:
+    path.write_bytes(b"x")
+    os.utime(path, (1, 1))
+    return str(path)
+
+
+def test_delete_batch_records_each_call_on_op_watch(tmp_path):
+    from utils.stall import OpWatch
+
+    watch = OpWatch()
+    paths = [_cold_file(tmp_path / "a.bin"), _cold_file(tmp_path / "b.bin")]
+
+    deleted, _, _ = _deleter.delete_batch(paths, False, logging.getLogger("test"), op_watch=watch)
+
+    assert deleted == 2
+    assert watch.done() == 4  # one stat and one unlink per file
+    assert watch.stalled_for(1e12) == 0
+
+
+def test_op_watch_shows_the_path_of_a_blocked_unlink(tmp_path, monkeypatch):
+    from utils.stall import OpWatch
+
+    watch = OpWatch()
+    path = _cold_file(tmp_path / "stuck.bin")
+    entered, release = threading.Event(), threading.Event()
+    real_unlink = os.unlink
+
+    def blocking_unlink(p):
+        entered.set()
+        release.wait(10)
+        real_unlink(p)
+
+    monkeypatch.setattr(_deleter.os, "unlink", blocking_unlink)
+    worker = threading.Thread(
+        target=_deleter.delete_batch,
+        args=([path], False, logging.getLogger("test")),
+        kwargs={"op_watch": watch},
+    )
+    worker.start()
+    try:
+        assert entered.wait(10)
+        assert watch.path() == path
+        assert watch.stalled_for(1e12) > 0
+    finally:
+        release.set()
+        worker.join(10)
+    assert watch.stalled_for(1e12) == 0
+    assert not os.path.exists(path)

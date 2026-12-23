@@ -8,6 +8,7 @@ N+2 Process Architecture:
 - P(N+2): Deleter process that performs actual file deletions
 """
 
+import functools
 import logging
 import multiprocessing
 import os
@@ -26,6 +27,7 @@ from utils.logging_helpers import (
     AGGREGATED_LOGGING_INTERVAL_SECONDS,
     log_aggregated_stats,
 )
+from utils.stall import OpWatch, StallGuard
 from utils.system import setup_logging
 
 # Minimum interval between child process health checks in the monitoring loop
@@ -67,6 +69,13 @@ class PVCEvictor:
 
         # Convert Config to dict for pickling (needed for multiprocessing)
         self.config_dict = self.config.to_dict()
+
+        # The deleter records each stat/unlink here so a call that never
+        # returns (a hung PVC) can be told apart from an idle deleter.
+        self.deleter_watch = OpWatch()
+        self.deleter_guard = StallGuard(
+            "Deleter", self.deleter_watch, config.deleter_stall_timeout_seconds, self.logger
+        )
 
         total_procs = config.num_crawler_processes + 2
         if config.enable_dir_cleanup:
@@ -135,6 +144,27 @@ class PVCEvictor:
         self.shutdown_event.set()  # Signal all processes to shutdown
         self.deletion_event.clear()  # Stop deletion immediately
 
+    def _start_deleter(self, process_num: int, cache_path: Path) -> multiprocessing.Process:
+        """Starts the deleter. A previous deleter must have exited."""
+        self.deleter_watch.clear()
+        process = multiprocessing.Process(
+            target=deleter_process,
+            args=(
+                process_num,
+                cache_path,
+                self.config_dict,
+                self.deletion_event,
+                self.deletion_queue,
+                self.result_queue,
+                self.shutdown_event,
+                self.folder_queue,
+                self.deleter_watch,
+            ),
+            name=f"Deleter-P{process_num}",
+        )
+        process.start()
+        return process
+
     def run(self):
         """Main coordination loop - spawns and manages all processes."""
         total_processes = self.config.num_crawler_processes + 2
@@ -200,21 +230,7 @@ class PVCEvictor:
 
         # Spawn P(N+2): Deleter process
         deleter_process_num = self.config.num_crawler_processes + 2
-        deleter_process_obj = multiprocessing.Process(
-            target=deleter_process,
-            args=(
-                deleter_process_num,
-                cache_path,
-                self.config_dict,
-                self.deletion_event,
-                self.deletion_queue,
-                self.result_queue,
-                self.shutdown_event,
-                self.folder_queue,
-            ),
-            name=f"Deleter-P{deleter_process_num}",
-        )
-        deleter_process_obj.start()
+        deleter_process_obj = self._start_deleter(deleter_process_num, cache_path)
         self.logger.info(f"Started deleter P{deleter_process_num}")
 
         # Spawn P(N+3): Folder Cleaner background process (if enabled)
@@ -322,21 +338,12 @@ class PVCEvictor:
                     deleter_process_num = self.config.num_crawler_processes + 2
                     if not deleter_process_obj.is_alive():
                         self.logger.error(f"Deleter P{deleter_process_num} died, restarting...")
-                        deleter_process_obj = multiprocessing.Process(
-                            target=deleter_process,
-                            args=(
-                                deleter_process_num,
-                                cache_path,
-                                self.config_dict,
-                                self.deletion_event,
-                                self.deletion_queue,
-                                self.result_queue,
-                                self.shutdown_event,
-                                self.folder_queue,
-                            ),
-                            name=f"Deleter-P{deleter_process_num}",
+                        deleter_process_obj = self._start_deleter(deleter_process_num, cache_path)
+                    else:
+                        deleter_process_obj = self.deleter_guard.check(
+                            deleter_process_obj,
+                            functools.partial(self._start_deleter, deleter_process_num, cache_path),
                         )
-                        deleter_process_obj.start()
 
                     if (
                         self.config.enable_dir_cleanup
