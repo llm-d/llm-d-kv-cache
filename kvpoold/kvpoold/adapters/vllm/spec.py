@@ -67,6 +67,12 @@ class KVPooldOffloadingSpec(CPUOffloadingSpec):
         self.kvpoold_address: str = self.extra_config["kvpoold_address"]
         self._attach_timeout_ms = int(self.extra_config.get("attach_timeout_ms", DEFAULT_ATTACH_TIMEOUT_MS))
         self._call_timeout_ms = int(self.extra_config.get("call_timeout_ms", DEFAULT_CALL_TIMEOUT_MS))
+        # vLLM's connector then serves without offloading until every GPU worker
+        # reports ready, so an engine with a worker that serves without the pool
+        # never looks up, loads or stores. CPUOffloadingSpec clears it on platforms
+        # that cannot pin the region in the background, but the workers here pin
+        # nothing in the background (no defer_host_setup) and are ready once built.
+        self.async_init = True
 
     def make_client(self) -> KVPooldClient:
         """A client of the pool server for this engine, not yet attached."""
@@ -213,8 +219,10 @@ class KVPooldWorker(OffloadingWorker):
 class DisabledWorker(OffloadingWorker):
     """The worker of a process that serves without the pool.
 
-    vLLM asserts that every submission is accepted, so each job is accepted and
-    then reported failed, and the engine recomputes instead of copying.
+    It never reports ready, so the engine serves without offloading (see
+    ``KVPooldOffloadingSpec.async_init``) and submits no job to it. vLLM asserts
+    that every submission is accepted, so a job is still accepted and then
+    reported failed.
     """
 
     def __init__(self) -> None:
@@ -242,3 +250,6 @@ class DisabledWorker(OffloadingWorker):
     def make_compute_wait(self, job_ids: set[int]) -> None:
         # Nothing is ever copied, so the compute work has nothing to wait for.
         pass
+
+    def is_ready(self) -> bool:
+        return False
