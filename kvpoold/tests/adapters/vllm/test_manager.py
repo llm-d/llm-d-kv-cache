@@ -32,7 +32,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from kvpoold.adapters.vllm.manager import KVPooldOffloadingManager
-from kvpoold.adapters.vllm.spec import KVPooldOffloadingSpec
+from kvpoold.adapters.vllm.spec import DetachedLoadSpec, KVPooldOffloadingSpec
 
 from ...server.fake_engine import key
 from .conftest import KV_BYTES_PER_BLOCK, POOL_CHUNKS, barrier, kv_caches
@@ -383,6 +383,16 @@ def test_a_failed_load_releases_its_pins(engine, read_stats):
     step_end(manager, loaded([key(0)], request, success=False))
 
     assert read_stats(manager)["client_pins"] == 0
+
+
+def test_a_load_after_a_detach_is_failed_by_the_workers(engine, read_stats):
+    manager = engine()
+    store(manager, [0])
+    request = ReqContext(req_id="load")
+    assert commit(manager, [key(0)], request) is not None
+    manager.client._detach()  # as on a timeout or UnknownClient
+
+    assert isinstance(manager.prepare_load([key(0)], request), DetachedLoadSpec)
 
 
 # --- Config info -------------------------------------------------------------------

@@ -28,7 +28,8 @@ vllm serve <model> --kv-transfer-config '{
     "spec_name": "KVPooldOffloadingSpec",
     "canonical_layout": true,
     "kvpoold_address": "ipc:///host-shm/kvpoold.sock"
-  }}'
+  },
+  "kv_load_failure_policy": "recompute"}'
 ```
 
 The engine sets no pool size and no region location; both come from the server. The server's `--kv-bytes-per-chunk` must be the engines' chunk size: an engine with another one serves without the pool, and its log names its size. Every flag and key is in [docs/deployment.md](docs/deployment.md).
@@ -57,7 +58,7 @@ The engine sets no pool size and no region location; both come from the server. 
 - A load of a chunk that is still being written is not waited for: vLLM commits to such a chunk and holds the request until it is readable, but the server pins only readable chunks, so it answers `NotCommitted` and vLLM computes those tokens.
 - A load from the pool takes two steps more than one vLLM's own CPU tier answers at once: a key's first lookup, and the request's commit, are each answered in a later step, when the server's reply has arrived.
 - A store of computed chunks waits one step for the server's reply: the first offer of the chunks stores nothing, and the next offer of the same chunks stores them. A finished request's GPU blocks are free for other requests while its tail waits, so a chunk whose block is reused in that step is not stored.
-- A server that stops answering between an engine's commit and its load cannot be recovered from: vLLM gives a manager no way to fail a load, so the engine stops with an error rather than compute on KV it never loaded.
+- A load of an engine that detached from the server after its commit fails: the server may have released the chunks since. vLLM then applies `kv_load_failure_policy`, so set it to `recompute`; its default, `fail`, ends the request with an error. A load vLLM runs within the step it schedules the request (a sync load) cannot be failed, so its engine stops with an error.
 - `KVPooldOffloadingManager` does not override vLLM's `reset_cache`, so an engine's connector cache reset does not reach the pool. vLLM resets the connector on `/pause` (by default with `clear_cache`, which weight updates use), on sleep and on release of KV cache memory, and on `/reset_prefix_cache` only with `reset_external`. After such a reset, the pool keeps its chunks. Block hashes cover token ids only, so those chunks stay hits for the same keys, and after a weight update an engine can load KV computed with the old weights. vLLM drops the completions of the copies in flight at the reset, so the engine never sends them in `CompleteTransfers`, and their pins and writes are held until the engine leaves.
 - An attach waits up to `attach_timeout_ms` for a server to connect, then up to the same again for its reply. With no `kvpoold` running on the node, each GPU worker waits the full `attach_timeout_ms` (the workers wait in parallel), and then the scheduler waits it again, so at the default 300 000 ms an engine starts serving without the pool after about 10 minutes.
 

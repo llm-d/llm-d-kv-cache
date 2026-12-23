@@ -435,14 +435,14 @@ def test_a_load_of_a_key_the_request_did_not_commit_is_a_bug(server, scheduler):
         scheduler.prepare_load("req-1", [KEY_B], [None])
 
 
-def test_a_load_raises_when_the_client_has_detached(server, scheduler):
+def test_a_load_after_a_detach_has_no_chunk_ids_and_tells_the_server_nothing(server, scheduler):
     pin(scheduler, "req-1", [KEY_A])
-    server.handler = lambda m: UnknownClient(call_id=m.call_id)
-    assert scheduler.prepare_store("req-1", [KEY_B], [None], [0], "on_compute") is None  # the server lost the engine
+    server.handler = lambda m: UnknownClient(call_id=m.call_id)  # the server restarted
+    assert scheduler.prepare_store("req-1", [KEY_B], [None], [0], "on_compute") is None
     assert not scheduler.attached
-    # Matched on the call it names, not the wording, which is prose.
-    with pytest.raises(RuntimeError, match="prepare_load"):
-        scheduler.prepare_load("req-1", [KEY_A], [None])
+
+    assert scheduler.prepare_load("req-1", [KEY_A], [None]) is None
+    assert server.sent(PrepareLoad) == []
 
 
 def test_the_end_of_the_step_releases_what_its_load_did_not_take(server, scheduler):

@@ -17,10 +17,12 @@
 import os
 
 import pytest
+from vllm.v1.kv_offload.base import TransferResult
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
-from kvpoold.adapters.vllm.spec import DisabledWorker, KVPooldOffloadingSpec
+from kvpoold.adapters.vllm.spec import DetachedLoadSpec, DisabledWorker, KVPooldOffloadingSpec, KVPooldWorker
 
 from .conftest import KV_BYTES_PER_BLOCK, POOL_CHUNKS, kv_caches, offloading_config
 
@@ -40,8 +42,9 @@ def test_a_worker_maps_the_servers_region_and_runs_vllms_worker_on_it(make_spec)
     spec = make_spec()
     worker = spec.create_worker(kv_caches())
     try:
-        assert isinstance(worker, CPUOffloadingWorker)
-        region = worker._mmap_region
+        assert isinstance(worker, KVPooldWorker)
+        assert isinstance(worker._inner, CPUOffloadingWorker)
+        region = worker._inner._mmap_region
         assert region.num_chunks == POOL_CHUNKS
         # The server created the files; the worker only joined them.
         assert not region._creator
@@ -112,6 +115,41 @@ def test_the_disabled_worker_accepts_every_job_and_reports_it_failed():
     worker.wait({1})
 
     assert sorted((r.job_id, r.success) for r in worker.get_finished()) == [(1, False), (2, False)]
+    assert worker.get_finished() == []
+
+
+# --- The pool worker ------------------------------------------------------------
+
+
+class FakeWorker(DisabledWorker):
+    """Records the calls it gets, and reports each submitted job succeeded."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loads: list[int] = []
+        self.waited: list[set[int]] = []
+
+    def submit_load(self, job_id, src_spec, device_ptrs, expedited=False):
+        self.loads.append(job_id)
+        return super().submit_load(job_id, src_spec, device_ptrs, expedited)
+
+    def get_finished(self):
+        return [TransferResult(job_id=r.job_id, success=True) for r in super().get_finished()]
+
+    def wait(self, job_ids):
+        self.waited.append(job_ids)
+
+
+def test_the_pool_worker_fails_a_detached_load_without_copying_it():
+    inner = FakeWorker()
+    worker = KVPooldWorker(inner)
+    assert worker.submit_load(1, DetachedLoadSpec(), None)
+    assert worker.submit_load(2, CPULoadStoreSpec([0]), None)
+    worker.wait({1, 2})
+
+    assert inner.loads == [2]
+    assert inner.waited == [{2}]
+    assert sorted((r.job_id, r.success) for r in worker.get_finished()) == [(1, False), (2, True)]
     assert worker.get_finished() == []
 
 

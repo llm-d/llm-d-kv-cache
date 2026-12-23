@@ -18,7 +18,8 @@ vLLM builds one instance in the scheduler process and one in each GPU worker.
 The pool server owns the pool:
 
 - ``create_worker()``, in each GPU worker, attaches to the server, maps the
-  region it describes, and builds vLLM's stock ``CPUOffloadingWorker`` on it.
+  region it describes, and builds vLLM's stock ``CPUOffloadingWorker`` on it,
+  inside a ``KVPooldWorker`` that fails the loads the manager could not serve.
 - ``get_manager()``, in the scheduler, returns ``KVPooldOffloadingManager``,
   which attaches and sends every manager call to the server.
 
@@ -28,7 +29,7 @@ serves without the pool.
 """
 
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
@@ -101,7 +102,7 @@ class KVPooldOffloadingSpec(CPUOffloadingSpec):
         if region is None:
             return DisabledWorker()
         try:
-            return CPUOffloadingWorker(
+            worker = CPUOffloadingWorker(
                 kv_caches=kv_caches,
                 blocks_per_chunk=self.blocks_per_chunk,
                 num_cpu_chunks=descriptor.num_chunks,
@@ -112,6 +113,7 @@ class KVPooldOffloadingSpec(CPUOffloadingSpec):
         except Exception:
             region.cleanup()
             raise
+        return KVPooldWorker(worker)
 
     def _map(self, descriptor: ShmFileRegion) -> SharedOffloadRegion | None:
         """Map the region's files, or return None when they cannot be mapped."""
@@ -153,6 +155,59 @@ class KVPooldOffloadingSpec(CPUOffloadingSpec):
             warn_without_pool("the region's files disappeared while they were being mapped")
             return None
         return region
+
+
+@dataclass
+class DetachedLoadSpec(LoadStoreSpec):
+    """A load the manager could not serve: its engine detached from the server
+    after the commit, so the chunks may hold other KV by now. ``KVPooldWorker`` fails
+    it without copying."""
+
+
+class KVPooldWorker(OffloadingWorker):
+    """vLLM's ``CPUOffloadingWorker`` on the pool's region, which fails each load
+    of a ``DetachedLoadSpec`` instead of copying it.
+
+    vLLM asserts that every submission is accepted, so such a load is accepted and
+    reported failed by the next ``get_finished()``. vLLM then applies its
+    ``kv_load_failure_policy`` to the request.
+    """
+
+    def __init__(self, inner: CPUOffloadingWorker) -> None:
+        self._inner = inner
+        self._failed_loads: list[int] = []
+
+    def submit_store(self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec) -> bool:
+        return self._inner.submit_store(job_id, device_ptrs, dst_spec)
+
+    def submit_load(
+        self, job_id: int, src_spec: LoadStoreSpec, device_ptrs: DevicePointers, expedited: bool = False
+    ) -> bool:
+        if isinstance(src_spec, DetachedLoadSpec):
+            self._failed_loads.append(job_id)
+            return True
+        return self._inner.submit_load(job_id, src_spec, device_ptrs, expedited)
+
+    def get_finished(self) -> list[TransferResult]:
+        failed, self._failed_loads = self._failed_loads, []
+        return self._inner.get_finished() + [TransferResult(job_id=job_id, success=False) for job_id in failed]
+
+    def wait(self, job_ids: set[int]) -> None:
+        # A failed load is never in flight. As with vLLM's own worker, the jobs
+        # waited for are still reported by get_finished().
+        self._inner.wait(job_ids.difference(self._failed_loads))
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self._inner.make_compute_wait(job_ids.difference(self._failed_loads))
+
+    def start_deferred_setup(self) -> None:
+        self._inner.start_deferred_setup()
+
+    def is_ready(self) -> bool:
+        return self._inner.is_ready()
+
+    def shutdown(self) -> None:
+        self._inner.shutdown()
 
 
 class DisabledWorker(OffloadingWorker):

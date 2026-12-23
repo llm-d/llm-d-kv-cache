@@ -343,16 +343,18 @@ class KVPooldClient:
         self._commits[req_id] = _Commit(submission=submission, keys=keys, to_load=set(keys))
         return True
 
-    def prepare_load(self, req_id: str, keys: Sequence[OffloadKey], positions: Sequence[int | None]) -> list[int]:
+    def prepare_load(
+        self, req_id: str, keys: Sequence[OffloadKey], positions: Sequence[int | None]
+    ) -> list[int] | None:
         """The chunk ids of ``keys``, in the same order, from the request's commit.
         A ``PrepareLoad`` notice tells the server, which moves the keys' pins from
         the commit to the load.
 
-        Raises ``RuntimeError`` if the client is detached: the server may no longer
-        hold the pins, and the engine cannot fail a load.
+        Returns None if the client is detached: the server may no longer hold the
+        pins, so the chunks may hold other KV by now, and the load must fail.
         """
         if not self._attached:
-            raise RuntimeError("KVPoold server detached. All KV cache is lost and prepare_load cannot continue.")
+            return None
         commit = self._commits.get(req_id)
         assert commit is not None and commit.pinned, f"{req_id} has no pinned commit to load from"
         keys = list(keys)
