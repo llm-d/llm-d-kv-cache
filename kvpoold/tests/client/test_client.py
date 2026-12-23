@@ -41,6 +41,7 @@ from kvpoold.api.v1 import (
     OffloadKey,
     PrepareLoad,
     PrepareStore,
+    Probe,
     Reclaim,
     Refused,
     Release,
@@ -854,6 +855,14 @@ def test_the_call_index_follows_every_commit_and_store(server, scheduler):
     scheduler.request_finished("r1")
     assert index_matches(scheduler)
     assert scheduler._requests_by_call == {}
+
+
+def test_a_probe_is_discarded(server, scheduler):
+    """A probe only tells the server the connection is there; the client ignores it."""
+    server.start(Probe())
+    for _ in range(50):
+        assert scheduler.lookup("r1", KEY_A) in ("retry", "hit_pending", "miss")
+    assert scheduler.attached
 
 
 def test_a_reclaim_of_a_commit_the_engine_never_loaded_is_released(server, scheduler):

@@ -15,6 +15,8 @@
 """Version 1 of the protocol between engine processes and the pool server."""
 
 from kvpoold.api.v1.messages import (
+    HEARTBEAT_IVL_MS,
+    HEARTBEAT_TIMEOUT_MS,
     PROTOCOL_VERSION,
     Attach,
     AttachOk,
@@ -33,6 +35,7 @@ from kvpoold.api.v1.messages import (
     OffloadKey,
     PrepareLoad,
     PrepareStore,
+    Probe,
     Reclaim,
     Refused,
     Release,
@@ -46,6 +49,8 @@ from kvpoold.api.v1.messages import (
 from kvpoold.api.v1.region import RegionDescriptor, ShmFileRegion
 
 __all__ = [
+    "HEARTBEAT_IVL_MS",
+    "HEARTBEAT_TIMEOUT_MS",
     "PROTOCOL_VERSION",
     "Attach",
     "AttachOk",
@@ -64,6 +69,7 @@ __all__ = [
     "OffloadKey",
     "PrepareLoad",
     "PrepareStore",
+    "Probe",
     "Reclaim",
     "Refused",
     "RegionDescriptor",

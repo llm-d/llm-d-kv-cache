@@ -39,6 +39,8 @@ import zmq
 from vllm.utils.network_utils import make_zmq_socket
 
 from kvpoold.api.v1 import (
+    HEARTBEAT_IVL_MS,
+    HEARTBEAT_TIMEOUT_MS,
     PROTOCOL_VERSION,
     Attach,
     AttachOk,
@@ -53,6 +55,7 @@ from kvpoold.api.v1 import (
     NotCommitted,
     PrepareLoad,
     PrepareStore,
+    Probe,
     Reclaim,
     Refused,
     Release,
@@ -69,6 +72,10 @@ from kvpoold.server.pool import Pool
 from kvpoold.server.region import create_region, remove_region_files
 
 logger = logging.getLogger(__name__)
+
+PROBES_MISSED_LIMIT = 3
+"""How many probes in a row a scheduler may miss before the server treats it as
+gone. Times the sweep interval, this is longer than a reconnect takes."""
 
 
 class KVPooldServer:
@@ -100,6 +107,11 @@ class KVPooldServer:
 
         self._zmq_ctx = zmq.Context()
         self._router = make_zmq_socket(self._zmq_ctx, config.address, zmq.ROUTER, bind=True, linger=0)
+        # A send to a routing id with no connection fails instead of being dropped,
+        # which is how a probe learns that a scheduler is gone.
+        self._router.setsockopt(zmq.ROUTER_MANDATORY, 1)
+        self._router.setsockopt(zmq.HEARTBEAT_IVL, HEARTBEAT_IVL_MS)
+        self._router.setsockopt(zmq.HEARTBEAT_TIMEOUT, HEARTBEAT_TIMEOUT_MS)
         self._encoder = msgspec.msgpack.Encoder()
         self._decoder = msgspec.msgpack.Decoder(ToServer)
 
@@ -117,8 +129,8 @@ class KVPooldServer:
             self.sweep_if_due()
 
     def sweep_if_due(self) -> None:
-        """Run the pool's sweep if ``_sweep_interval`` has passed, and send the
-        ``Reclaim`` messages it starts."""
+        """Run the pool's sweep if ``_sweep_interval`` has passed, send the
+        ``Reclaim`` messages it starts, and probe every attached scheduler."""
         now = self._clock()
         if now < self._next_sweep:
             return
@@ -128,8 +140,25 @@ class KVPooldServer:
             self.pool.sweep(now)
             for client_id, call_id in self.pool.reclaims:
                 self._send_reclaim(client_id, call_id)
+            self._probe_all(now)
         except Exception:
             logger.exception("The sweep failed")
+
+    def _probe_all(self, now: float) -> None:
+        """Probe each attached scheduler. One whose connection is gone for
+        ``PROBES_MISSED_LIMIT`` probes in a row is moved to ``departed``."""
+        for identity, client_id in list(self._client_id_by_identity.items()):
+            client = self.clients.get(client_id)
+            if client is None:
+                continue
+            sent = self._send_to(identity, Probe())
+            if sent is None:
+                continue  # the queue is full, so the connection is there
+            client.probes_missed = 0 if sent else client.probes_missed + 1
+            if client.probes_missed >= PROBES_MISSED_LIMIT:
+                logger.warning("Scheduler of %s is gone; holding its records until they expire", client_id)
+                del self._client_id_by_identity[identity]
+                self.pool.disconnect_client(client_id, now)
 
     def _send_reclaim(self, client_id: str, call_id: int) -> None:
         """Send a ``Reclaim`` for one of the engine's calls."""
@@ -188,6 +217,8 @@ class KVPooldServer:
             if isinstance(message, Request):
                 self._send_to(identity, UnknownClient(call_id=message.call_id))
             return
+        # Any message proves the scheduler's connection is there.
+        client.probes_missed = 0
 
         try:
             reply = self._serve(client, message)
@@ -203,9 +234,18 @@ class KVPooldServer:
         client_id = self._client_id_by_identity.get(identity)
         return self.clients.get(client_id) if client_id is not None else None
 
-    def _send_to(self, identity: bytes, message: FromServer) -> None:
-        """Send ``message`` to the connection ``identity`` names."""
-        self._router.send_multipart([identity, b"", self._encoder.encode(message)])
+    def _send_to(self, identity: bytes, message: FromServer) -> bool | None:
+        """Send ``message`` to the connection ``identity`` names. Return True if it
+        was sent, False if that connection is gone, and None if its queue is full."""
+        try:
+            self._router.send_multipart([identity, b"", self._encoder.encode(message)], flags=zmq.NOBLOCK)
+        except zmq.Again:
+            return None
+        except zmq.ZMQError as e:
+            if e.errno != zmq.EHOSTUNREACH:
+                raise
+            return False
+        return True
 
     def _serve(self, client: ClientContext, message: ToServer) -> FromServer | None:
         """Serve one message from an attached client; return the reply to a

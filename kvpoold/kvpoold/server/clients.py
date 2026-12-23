@@ -79,6 +79,8 @@ class ClientContext:
     """The engine's id."""
     session_id: str = ""
     """The scheduler's session, which is also its connection's routing id."""
+    probes_missed: int = 0
+    """Probes in a row that found the scheduler's connection gone."""
     commits: dict[int, Commit] = field(default_factory=dict)
     """Commits by call id."""
     loads: dict[int, Load] = field(default_factory=dict)

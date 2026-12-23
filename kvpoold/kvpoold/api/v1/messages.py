@@ -33,6 +33,12 @@ from kvpoold.api.v1.region import ShmFileRegion
 
 PROTOCOL_VERSION = 1
 
+HEARTBEAT_IVL_MS = 2000
+"""How often each side sends a ZMTP heartbeat on an idle connection."""
+HEARTBEAT_TIMEOUT_MS = 4000
+"""How long a side waits for a heartbeat's answer before it drops the connection,
+so a crashed host or a lost network is noticed even though no close arrives."""
+
 # OffloadKey: the block hash followed by the KV cache group index.
 OffloadKey = bytes
 
@@ -248,5 +254,13 @@ Notice = PrepareLoad | CompleteTransfers | RequestFinished | Release | Leave
 ToServer = Request | Notice
 """Every message the pool server receives."""
 
-FromServer = AttachOk | Refused | LookupOk | Committed | NotCommitted | StoreSpec | NoSpace | UnknownClient | Reclaim
+
+class Probe(_Message):
+    """Sent by the server to each attached scheduler once per sweep, to learn whether
+    its connection is still there. The engine discards it."""
+
+
+FromServer = (
+    AttachOk | Refused | LookupOk | Committed | NotCommitted | StoreSpec | NoSpace | UnknownClient | Reclaim | Probe
+)
 """Every message an engine process receives."""

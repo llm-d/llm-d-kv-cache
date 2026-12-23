@@ -22,7 +22,7 @@ import zmq
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.kv_offload.base import make_offload_key
 
-from kvpoold.api.v1 import PROTOCOL_VERSION, Attach, FromServer, Reclaim
+from kvpoold.api.v1 import PROTOCOL_VERSION, Attach, FromServer, Probe, Reclaim
 
 KV_BYTES_PER_CHUNK = 1 << 20
 
@@ -35,8 +35,8 @@ def key(i: int, group: int = 0) -> bytes:
 
 
 class FakeEngineProcess:
-    def __init__(self, address: str) -> None:
-        self.session_id = secrets.token_hex(8)
+    def __init__(self, address: str, session_id: str | None = None) -> None:
+        self.session_id = session_id or secrets.token_hex(8)
         """The session this process attaches with, and its connection's routing id."""
         self._ctx = zmq.Context()
         self._dealer = make_zmq_socket(
@@ -71,12 +71,14 @@ class FakeEngineProcess:
     def request(self, message):
         """Send a request and return its reply.
 
-        A ``Reclaim`` may arrive first, since the server starts it rather than
-        answering with it: it is kept in ``reclaims`` and the reply read after."""
+        A ``Reclaim`` or ``Probe`` may arrive first, since the server sends them
+        unprompted: a ``Reclaim`` is kept in ``reclaims``, a ``Probe`` is dropped,
+        and the reply is read after."""
         self.send(message)
         reply = self.receive()
-        while isinstance(reply, Reclaim):
-            self.reclaims.append(reply)
+        while isinstance(reply, Reclaim | Probe):
+            if isinstance(reply, Reclaim):
+                self.reclaims.append(reply)
             reply = self.receive()
         assert reply.call_id == message.call_id
         return reply
