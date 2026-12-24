@@ -143,6 +143,23 @@ def test_worker_that_exits_long_after_sigkill_counts_as_restarted(caplog):
     assert not guard.unhealthy and "recovered" in caplog.text
 
 
+def test_worker_whose_call_returns_after_the_check_is_kept(monkeypatch):
+    watch = OpWatch()
+    guard = new_guard(watch)
+    process, start = FakeProcess(), Starter()
+    watch.begin("/kv/a.bin")
+    # The guard reads the path once the call counts as stalled: the call returns right then.
+    monkeypatch.setattr(watch, "path", lambda: watch.end() or "/kv/a.bin")
+
+    assert guard.check(process, start, now=stalled_now(watch)) is process
+    assert process.signals == [] and start.started == []
+
+    # The worker goes on, and its next stall is still caught.
+    monkeypatch.undo()
+    watch.begin("/kv/b.bin")
+    assert guard.check(process, start, now=stalled_now(watch)) is start.started[0]
+
+
 def test_zero_timeout_disables_the_check():
     watch = OpWatch()
     guard = new_guard(watch, timeout=0)
@@ -251,4 +268,66 @@ def test_replacement_reaches_the_folder_cleaner(tmp_path, monkeypatch):
     finally:
         for process in (worker, replacement):
             process.kill()
+            process.join(10)
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="needs fork")
+def test_call_that_returns_just_before_the_kill_leaves_no_lock(tmp_path, monkeypatch):
+    """The stuck unlink returns between the check and the kill, and the deleter goes on to its queue."""
+    ctx = multiprocessing.get_context("fork")
+    deletion, shutdown, returns = ctx.Event(), ctx.Event(), ctx.Event()
+    deletion.set()
+    files, results, watch = ctx.Queue(), PipeQueue(), OpWatch(ctx)
+    real_unlink = os.unlink
+
+    def unlink(path):
+        if path.endswith("stuck.bin"):
+            returns.wait()
+        real_unlink(path)
+
+    monkeypatch.setattr(deleter.os, "unlink", unlink)
+
+    def offer_cold_file(name):
+        path = tmp_path / name
+        path.write_bytes(b"x")
+        os.utime(path, (1, 1))
+        crawler = ctx.Process(target=files.put, args=(str(path),))
+        crawler.start()
+        crawler.join(10)
+        return path
+
+    def start():
+        args = (1, tmp_path, DELETER_CONFIG, deletion, files, results, shutdown, None, watch)
+        process = ctx.Process(target=deleter.deleter_process, args=args)
+        process.start()
+        return process
+
+    worker = replacement = start()
+    kill = worker.kill
+
+    def late_kill():
+        returns.set()
+        time.sleep(0.5)  # unless it is held, the deleter now waits for a file, with the queue's read lock
+        kill()
+
+    monkeypatch.setattr(worker, "kill", late_kill)
+    try:
+        offer_cold_file("stuck.bin")
+        deadline = time.monotonic() + 30
+        while watch.stalled_for(time.monotonic()) < 0.2:
+            assert time.monotonic() < deadline, "the deleter never got stuck"
+            time.sleep(0.01)
+
+        guard = StallGuard("Deleter", watch, 0.1, logging.getLogger("test"))
+        replacement = guard.check(worker, start)
+        assert worker.exitcode == -signal.SIGKILL
+        after = offer_cold_file("after.bin")
+        deadline = time.monotonic() + 10
+        while after.exists():
+            assert time.monotonic() < deadline, "the replacement never got a file"
+            time.sleep(0.01)
+    finally:
+        kill()
+        replacement.kill()
+        for process in (worker, replacement):
             process.join(10)

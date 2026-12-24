@@ -57,9 +57,10 @@ class PVCEvictor:
         # - folder_queue: PipeQueue - FIFO queue, crawlers and deleter put emptied folders, folder cleaner gets them
         # Events use shared memory, queues use pipes with pickling
         #
-        # The main process may kill the deleter during a stat or unlink. It writes
-        # only to the two PipeQueues, which stay usable for the others then, and
-        # never reads deletion_queue during such a call.
+        # The main process may kill the deleter during a stat or unlink, and keeps
+        # it there until it is dead (OpWatch.hold). The deleter writes only to the
+        # two PipeQueues, which stay usable for the others then, and never reads
+        # deletion_queue during such a call.
 
         # Initialize shared objects for IPC
         self.deletion_event = multiprocessing.Event()  # Activator controls Deleter, Crawlers check this
