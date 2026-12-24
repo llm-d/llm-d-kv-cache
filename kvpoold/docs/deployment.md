@@ -10,13 +10,15 @@ The manifests are in `kvpoold/deploy/`:
 | `openshift-scc.yaml` | OpenShift only: the SCC, and the ClusterRole and RoleBinding that let the ServiceAccount use it. Needs cluster-admin. |
 | `daemonset.yaml` | `kvpoold`, once per engine node. |
 | `engine-example.yaml` | One engine that offloads to it: a Deployment of one `vllm serve` replica. |
+| `vllm.env` | The vLLM commit both pods run, and its wheel. The server's image is built from it, and the engine installs from it. |
+| `kustomization.yaml` | Everything above except `openshift-scc.yaml`, with `vllm.env` as the `vllm-version` ConfigMap the engine reads. |
 
 ```bash
-oc apply -f kvpoold/deploy/service-account.yaml
 oc apply -f kvpoold/deploy/openshift-scc.yaml   # OpenShift only, cluster-admin
-oc apply -f kvpoold/deploy/daemonset.yaml
-oc apply -f kvpoold/deploy/engine-example.yaml
+oc apply -k kvpoold/deploy/
 ```
+
+`engine-example.yaml` needs the ConfigMap the kustomization makes, so apply the directory with `-k`, not the file with `-f`.
 
 Both pods run on the nodes labelled `node.llm-d/kvpoold=true`, and nowhere else:
 

@@ -13,8 +13,11 @@
 # layout as the others: the pool is one namespace of interchangeable chunks.
 #
 # The pod installs vLLM at the commit kvpoold is tested with (see
-# docs/upstream-versions.md), then the kvpoold package, then serves. Both sides
-# must run the same vLLM: they split the region into the same segment files.
+# docs/upstream-versions.md), then the kvpoold package, then serves. The commit
+# and its wheel come from the vllm-version ConfigMap, which kustomization.yaml
+# makes from vllm.env, the file the server's image is built from: apply this
+# directory with `oc apply -k`, not this file alone. Both sides must run the
+# same vLLM: they split the region into the same segment files.
 #
 # The kvpoold package comes from the git tag KVPOOLD_REF names, which is the
 # release of the same version as the server's image in daemonset.yaml.
@@ -87,9 +90,9 @@ spec:
             - |
               set -euo pipefail
 
-              # The vLLM the pool server runs (docs/upstream-versions.md).
+              # The vLLM the pool server runs, from the vllm-version ConfigMap.
               pip install --no-deps --quiet \
-                "https://wheels.vllm.ai/2bb7eba33984ce19999b3118142b1a32b2f2cb37/vllm-0.35.0rc1.dev110%2Bg2bb7eba33-cp38-abi3-manylinux_2_28_x86_64.whl"
+                "https://wheels.vllm.ai/${VLLM_COMMIT}/${VLLM_WHEEL}"
 
               # The kvpoold package, which registers KVPooldOffloadingSpec with
               # vLLM.
@@ -97,11 +100,13 @@ spec:
                 "https://github.com/llm-d/llm-d-kv-cache/archive/${KVPOOLD_REF}.zip#subdirectory=kvpoold"
 
               python3 - <<'EOF'
+              import os
               from importlib.metadata import entry_points
 
               import vllm
 
-              assert "2bb7eba33" in vllm.__version__, f"vLLM {vllm.__version__} is not the commit kvpoold runs"
+              want = "g" + os.environ["VLLM_COMMIT"][:9]
+              assert want in vllm.__version__, f"vLLM {vllm.__version__} is not the commit kvpoold runs ({want})"
               assert "kvpoold" in [e.name for e in entry_points(group="vllm.general_plugins")]
               import kvpoold.adapters.vllm.spec  # noqa: F401
               print("vLLM", vllm.__version__, "- KVPooldOffloadingSpec registered")
@@ -122,6 +127,10 @@ spec:
           ports:
             - name: http
               containerPort: 8000
+          # VLLM_COMMIT and VLLM_WHEEL, which the script above installs.
+          envFrom:
+            - configMapRef:
+                name: vllm-version
           env:
             # The model to serve. Every engine on the node must serve the same
             # one: the pool is one namespace of interchangeable chunks. Its

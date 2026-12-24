@@ -48,7 +48,7 @@ On Kubernetes, `deploy/` has the manifests: the ServiceAccount both pods run as,
 - `kvpoold/client/`: one engine process's side of the protocol, independent of the engine: `KVPooldClient`, over the DEALER transport in `session.py`.
 - `kvpoold/adapters/vllm/`: the vLLM adapter: `KVPooldOffloadingSpec` (`spec.py`), the `KVPooldOffloadingManager` over `KVPooldClient` (`manager.py`), and the `vllm.general_plugins` registration (`plugin.py`).
 - `kvpoold/server/`: the server: the CLI and `ServerConfig`, the request loop (`app.py`), the records (`pool.py`), the engines' state (`clients.py`), and the region (`region.py`).
-- `deploy/`: the Kubernetes manifests: `service-account.yaml`, `daemonset.yaml`, `engine-example.yaml`, and `openshift-scc.yaml`.
+- `deploy/`: the Kubernetes manifests: `service-account.yaml`, `daemonset.yaml`, `engine-example.yaml`, `openshift-scc.yaml`, `vllm.env` (the vLLM commit), and `kustomization.yaml`.
 - `tests/`: unit tests, by package.
 
 ## Limits

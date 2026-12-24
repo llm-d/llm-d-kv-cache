@@ -4,7 +4,9 @@ kvpoold imports vLLM internals on both sides: the server uses vLLM's `CPUOffload
 
 ## vLLM
 
-**Tested with: vLLM main at commit `cf0b43a3c2`** (2026-12-14), the commit CI installs, or an image built from that commit. No release has it; vLLM publishes a wheel for every main commit at `https://wheels.vllm.ai/<commit>`. Other commits are untested: kvpoold uses vLLM internals (below) that vLLM changes without notice.
+**Tested with: the vLLM main commit in [`deploy/vllm.env`](../deploy/vllm.env)**, the one file that names it. CI installs it, the server's image is built from it, and the engine in `deploy/engine-example.yaml` installs its wheel. No release has it; vLLM publishes a wheel for every main commit at `https://wheels.vllm.ai/<commit>`. Other commits are untested: kvpoold uses vLLM internals (below) that vLLM changes without notice.
+
+To move to another commit, set `VLLM_COMMIT` and `VLLM_WHEEL` in `deploy/vllm.env`. The wheel's file name changes with every commit: take it from `https://wheels.vllm.ai/<commit>/vllm/`. The engine installs that wheel `--no-deps` over `vllm/vllm-openai:v0.35.0`, so check the new commit still requires that release's torch (`requirements/cuda.txt` at the commit).
 
 What kvpoold uses from vLLM:
 

@@ -1,5 +1,5 @@
 PYTHON ?= python3
-IMAGE ?= ghcr.io/llm-d/kvpoold
+IMAGE ?= quay.io/omerpaz95/kvpoold
 # The image tag deploy/daemonset.yaml names, so a local build is the image the
 # manifest pulls. ci-release.yaml publishes the same image tag from the git tag
 # kvpoold-$(TAG).
@@ -25,12 +25,11 @@ docker-build: ## Build the server's image, from this directory as the context
 	docker build -f Dockerfile -t $(IMAGE):$(TAG) .
 
 # kubeconform's default schema set has no OpenShift resources: it fails on the
-# SecurityContextConstraints kind. So the Kubernetes manifests are checked
-# against their schemas, and openshift-scc.yaml only for parsing and for the
+# SecurityContextConstraints kind. So the kustomization's output is checked
+# against its schemas, and openshift-scc.yaml only for parsing and for the
 # kinds it holds.
 manifests: ## Check the deploy manifests: schemas, and the OpenShift file's kinds
-	kubeconform -strict -summary -kubernetes-version 1.31.0 \
-	  -ignore-filename-pattern 'openshift-scc\.yaml' deploy/
+	kustomize build deploy/ | kubeconform -strict -summary -kubernetes-version 1.31.0 -
 	$(PYTHON) -c "import yaml; \
 	docs = [d for d in yaml.safe_load_all(open('deploy/openshift-scc.yaml')) if d]; \
 	kinds = [d['kind'] for d in docs]; \
