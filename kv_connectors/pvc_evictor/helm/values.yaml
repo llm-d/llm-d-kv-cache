@@ -4,9 +4,10 @@
 replicaCount: 1
 
 image:
-  repository: quay.io/pvc-evictor/pvc-evictor
-  pullPolicy: IfNotPresent
-  tag: "latest"
+  repository: ghcr.io/llm-d/llm-d-pvc-evictor
+  # Resolve the floating main tag when a pod starts.
+  pullPolicy: Always
+  tag: "main"
 
 # Service account to use
 serviceAccountName: default

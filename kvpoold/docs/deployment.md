@@ -52,8 +52,8 @@ That label is the same grant as the SCC, by another mechanism, and carries the s
 - **Memory.** `kvpoold` pre-faults the whole pool at start, before it binds its socket, so the pages are charged to its pod and a pool that does not fit fails its start. Set its memory to `--pool-bytes` plus the process's own memory, with requests equal to limits for CPU and memory, so the pod is not among the first evicted under memory pressure: evicting `kvpoold` loses the pool and frees none of its memory, which stays in the host's `/dev/shm`. The host's `/dev/shm` must also have room for the pool.
 - **Permissions.** The region's files (`0660`) and the socket (`0770`) belong to `kvpoold`'s group, its `runAsGroup`, and are open to that group only. Every engine pod `kvpoold` serves must have the same gid, as its `runAsGroup` or in its `supplementalGroups`; an engine outside the group cannot connect, and serves without the pool. The image's default group is 0, which OpenShift gives every pod. Its entrypoint sets the umask `0007` that gives the socket its group access; keep it if you replace the entrypoint.
 - **Nodes.** Run `kvpoold` only on the engines' nodes, with a `nodeSelector` for them and tolerations for their taints.
-- **SELinux.** On SELinux nodes, as on OpenShift, run `kvpoold` and the engine pods with `seLinuxOptions.type: spc_t`. A container's default type, `container_t`, cannot create or open files in the host's `/dev/shm`, which is `tmpfs_t`. `spc_t` is unconfined, so it is the type, not the level, that decides access: `seLinuxOptions.level` is left unset, and a pod that sets a level admits access to the files regardless.
-- **Image.** `kvpoold` and the engines run the same vLLM, since both split the region into the same segment files. See [Images](#images) and [upstream-versions.md](upstream-versions.md).
+- **SELinux.** On SELinux nodes, as on OpenShift, run `kvpoold` and the engine pods with `seLinuxOptions.type: spc_t`. A container's default type, `container_t`, cannot create or open files in the host's `/dev/shm`, which is `tmpfs_t`. On OpenShift, the pods' service account needs an SCC that allows `hostPath` volumes and that type, e.g. `privileged`.
+- **Image.** `kvpoold` and the engines run the same vLLM, since both split the region into the same segment files. See [upstream-versions.md](upstream-versions.md).
 - **Updates.** Use `updateStrategy: OnDelete`, and restart a node's `kvpoold` only together with its engines. A new `kvpoold` starts a new, empty pool, and the engines that were attached to the old one serve without the pool.
 
 ## `kvpoold` flags
@@ -177,7 +177,8 @@ vllm serve <model> --kv-transfer-config '{
     "spec_name": "KVPooldOffloadingSpec",
     "canonical_layout": true,
     "kvpoold_address": "ipc:///host-shm/kvpoold.sock"
-  }}'
+  },
+  "kv_load_failure_policy": "recompute"}'
 ```
 
 | Key | Default | Meaning |
@@ -185,5 +186,7 @@ vllm serve <model> --kv-transfer-config '{
 | `kvpoold_address` | required | The server's `--address`. |
 | `attach_timeout_ms` | 300000 | How long each process waits for the server to connect, and again for its attach answer. The server binds its socket once it has pre-faulted the pool, so an engine that starts with it waits out the pre-fault. |
 | `call_timeout_ms` | 1000 | How long the engine's request connection waits for one reply. Without an answer in time, the engine serves without the pool. |
+
+Set vLLM's `kv_load_failure_policy` to `recompute`, as above: a load that the engine committed to before it detached from the server fails, and `recompute` computes its tokens instead of ending the request with an error.
 
 Every engine on the node runs the same model, config and layout, with the same `--prefix-caching-hash-algo` and `PYTHONHASHSEED`. Nothing checks it; see the README's Limits.

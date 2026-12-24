@@ -59,7 +59,9 @@ class Session:
         """The call id of each submitted request whose reply has not been taken, and
         when the reply is given up on, in submit order. ``take_replies`` gives up on
         them in this order too, so a request is given up on no sooner than the
-        requests submitted before it."""
+        requests submitted before it, which needs the deadlines to be non-decreasing
+        (see ``submit``). ``take_replies`` is the only place a submission is given
+        up on."""
         self._replies: dict[int, FromServer] = {}
         """The replies that arrived for those requests, waiting for ``take_replies``."""
 
@@ -67,8 +69,12 @@ class Session:
         """Whether a pool server is connected, waiting up to ``timeout_ms`` for one."""
         return bool(self._dealer.poll(timeout_ms, zmq.POLLOUT))
 
-    def call(self, request_type: type, timeout_ms: int, **fields: Any) -> FromServer | None:
-        """Send a request and return its reply, or None if none arrives within ``timeout_ms``.
+    def call(self, request_type: type, timeout_ms: int, **fields: Any) -> tuple[int, FromServer | None]:
+        """Send a request and return its call id and its reply, which is None if
+        none arrives within ``timeout_ms``.
+
+        The call id is the one the server records the call under, so a caller whose
+        reply did not arrive can ``Release`` what the server holds for it.
 
         Each request gets its own ``call_id``, so a late reply to an earlier
         request is dropped rather than taken for this one's. Replies to
@@ -76,9 +82,9 @@ class Session:
         """
         call_id = next(self._call_ids)
         if not self.connected(timeout_ms):
-            return None
+            return call_id, None
         if not self._send(request_type(call_id=call_id, **fields)):
-            return None
+            return call_id, None
         deadline = time.monotonic() + timeout_ms / 1000
         while (remaining_ms := int((deadline - time.monotonic()) * 1000)) > 0:
             if not self._dealer.poll(remaining_ms, zmq.POLLIN):
@@ -87,10 +93,9 @@ class Session:
             if reply is None:
                 continue
             if reply.call_id == call_id:
-                return reply
+                return call_id, reply
             self._keep(reply)
-        self._sweep()
-        return None
+        return call_id, None
 
     def submit(self, request_type: type, timeout_ms: int, **fields: Any) -> int | None:
         """Send a request without waiting for its reply, and return its call id;
@@ -101,6 +106,10 @@ class Session:
         server is alive: the request is given up on, and its reply dropped, once
         it passes. A caller that does not take a reply costs this session nothing
         past the deadline.
+
+        Pass no shorter a timeout than the submission before it: ``take_replies``
+        gives up on submissions in submit order, so a shorter one would wait behind
+        an earlier, longer one.
         """
         call_id = next(self._call_ids)
         if not self.connected(0):
@@ -113,7 +122,12 @@ class Session:
     def take_replies(self) -> dict[int, FromServer | None]:
         """Without blocking: each submitted request that is settled, by call id, to
         its reply if it arrived or None once its deadline passed. A settled
-        request is forgotten: no call after this one returns it."""
+        request is forgotten: no call after this one returns it.
+
+        A reply wins over the deadline: it is used even when it arrived after the
+        deadline passed but before this call. Every submission is settled here,
+        so a caller that waits on a reply eventually learns that its request will
+        never be answered."""
         self._drain()
         settled: dict[int, FromServer | None] = dict(self._replies)
         self._replies.clear()
@@ -154,14 +168,6 @@ class Session:
         has been given up on."""
         if reply.call_id in self._deadlines:
             self._replies[reply.call_id] = reply
-
-    def _sweep(self) -> None:
-        """Give up on the submitted requests whose deadlines have passed, and drop
-        the replies that arrived for them."""
-        now = time.monotonic()
-        for call_id in [call_id for call_id, deadline in self._deadlines.items() if now >= deadline]:
-            del self._deadlines[call_id]
-            self._replies.pop(call_id, None)
 
     def _send(self, message: ToServer) -> bool:
         try:
