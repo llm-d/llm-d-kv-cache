@@ -2,15 +2,20 @@
 
 import logging
 import multiprocessing
+import os
+import queue
 import signal
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from processes import deleter  # noqa: E402
+from utils.pipe_queue import PipeQueue  # noqa: E402
 from utils.stall import OpWatch, StallGuard, watched  # noqa: E402
 
 TIMEOUT = 300.0
@@ -77,9 +82,8 @@ def test_stalled_worker_replaced_once_after_it_exits():
     assert not guard.unhealthy
     assert watch.stalled_for(time.monotonic()) == 0
 
-    # The replacement works, so a later stall gets its own restart.
-    watched(watch, "/kv/b.bin", lambda _: None)
-    assert guard.check(replacement, start) is replacement
+    # The replacement deletes a file, so a later stall gets its own restart.
+    watch.advance()
     watch.begin("/kv/c.bin")
     assert guard.check(replacement, start, now=stalled_now(watch)) is start.started[1]
 
@@ -91,24 +95,30 @@ def test_persistent_stall_reports_unhealthy_without_respawn(caplog):
     watch.begin("/kv/a.bin")
     replacement = guard.check(process, start, now=stalled_now(watch))
 
-    # The replacement stalls before finishing any call.
-    watch.begin("/kv/b.bin")
+    # stat works again, unlink still hangs: a call that returned is no progress.
     for _ in range(3):
+        watched(watch, "/kv/b.bin", lambda _: None)
+        assert guard.check(replacement, start) is replacement
+        watch.begin("/kv/b.bin")
         assert guard.check(replacement, start, now=stalled_now(watch)) is replacement
     assert guard.unhealthy
     assert len(start.started) == 1
     assert replacement.signals == []
-    assert "replacement stalled" in caplog.text and "/kv/b.bin" in caplog.text
+    assert caplog.text.count("Deleter is unhealthy: its replacement stalled") == 1 and "/kv/b.bin" in caplog.text
 
-    # Monitoring continues: the call returning is logged as a recovery.
+    # Monitoring continues: the first deleted file is logged as a recovery.
     with caplog.at_level(logging.INFO):
         watch.end()
-        assert guard.check(replacement, start) is replacement
+        guard.check(replacement, start)
+        assert "recovered" not in caplog.text
+        watch.advance()
+        guard.check(replacement, start)
     assert not guard.unhealthy
     assert "recovered" in caplog.text
 
 
-def test_unkillable_worker_is_not_replaced():
+def test_worker_that_exits_long_after_sigkill_counts_as_restarted(caplog):
+    caplog.set_level(logging.INFO)
     watch = OpWatch()
     guard = new_guard(watch)
     process, start = FakeProcess(unkillable=True), Starter()
@@ -116,10 +126,21 @@ def test_unkillable_worker_is_not_replaced():
 
     for _ in range(3):
         assert guard.check(process, start, now=stalled_now(watch)) is process
-
     assert process.signals == ["KILL"]
-    assert start.started == []
-    assert guard.unhealthy
+    assert guard.unhealthy and caplog.text.count("Deleter is unhealthy: it did not exit") == 1
+
+    # It exits after the join, so the main loop finds it dead and starts the next one.
+    process.alive = False
+    watch.clear()
+    replacement = start()
+    watch.begin("/kv/b.bin")
+    assert guard.check(replacement, start, now=stalled_now(watch)) is replacement
+    assert len(start.started) == 1 and replacement.signals == []
+    assert "recovered" not in caplog.text
+
+    watch.advance()
+    guard.check(replacement, start)
+    assert not guard.unhealthy and "recovered" in caplog.text
 
 
 def test_zero_timeout_disables_the_check():
@@ -140,6 +161,7 @@ def _blocked_call(watch):
 
 def _one_call(watch):
     watched(watch, "/kv/ok.bin", lambda _: None)
+    watch.advance()
 
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="needs fork")
@@ -170,5 +192,63 @@ def test_real_worker_stalled_in_a_call_is_replaced():
 
     assert worker.exitcode == -signal.SIGKILL
     assert replacement is not worker and replacement.exitcode == 0
-    assert watch.done() == 1
+    assert watch.progress() == 1
     assert not guard.unhealthy
+
+
+DELETER_CONFIG = {"deletion_batch_size": 100, "dry_run": False, "file_access_time_threshold_minutes": 60}
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="needs fork")
+def test_replacement_reaches_the_folder_cleaner(tmp_path, monkeypatch):
+    """The deleter stalls while nobody reads the folders it offered, as on a hung PVC."""
+    real_unlink = os.unlink
+
+    def unlink(path):
+        if path.endswith("stuck.bin"):
+            time.sleep(60)
+        real_unlink(path)
+
+    def cold_file(folder, name):
+        (tmp_path / folder).mkdir()
+        path = tmp_path / folder / name
+        path.write_bytes(b"x")
+        os.utime(path, (1, 1))
+        return str(path)
+
+    monkeypatch.setattr(deleter.os, "unlink", unlink)
+    ctx = multiprocessing.get_context("fork")
+    deletion, shutdown = ctx.Event(), ctx.Event()
+    deletion.set()
+    files, results, folders, watch = ctx.SimpleQueue(), PipeQueue(), PipeQueue(), OpWatch(ctx)
+    files_reader = types.SimpleNamespace(get=lambda timeout=None: files.get(), empty=files.empty)
+
+    def start():
+        args = (1, tmp_path, DELETER_CONFIG, deletion, files_reader, results, shutdown, folders, watch)
+        process = ctx.Process(target=deleter.deleter_process, args=args)
+        process.start()
+        return process
+
+    # More folders than a pipe holds by default.
+    offered = [cold_file(f"{i:04d}_g0", "a.bin") for i in range(1500)]
+    worker = replacement = start()
+    try:
+        for path in [*offered, cold_file("stuck", "stuck.bin")]:
+            files.put(path)
+        deadline = time.monotonic() + 30
+        while not watch.path().endswith("stuck.bin") or watch.stalled_for(time.monotonic()) == 0:
+            assert time.monotonic() < deadline, "the deleter never reached the stuck file"
+            time.sleep(0.01)
+
+        guard = StallGuard("Deleter", watch, 1.0, logging.getLogger("test"))
+        replacement = guard.check(worker, start, now=time.monotonic() + 2)
+        folder_paths = {os.path.dirname(path) for path in offered}
+        with pytest.raises(queue.Empty):  # the folder cleaner reads again
+            while True:
+                assert folders.get(timeout=0) in folder_paths
+        files.put(cold_file("after", "a.bin"))
+        assert folders.get(timeout=30) == str(tmp_path / "after")
+    finally:
+        for process in (worker, replacement):
+            process.kill()
+            process.join(10)

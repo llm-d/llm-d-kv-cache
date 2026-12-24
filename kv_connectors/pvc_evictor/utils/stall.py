@@ -16,15 +16,16 @@ PATH_BYTES = 1024
 class OpWatch:
     """The start time and path of a worker's current filesystem call, in shared memory.
 
-    The worker calls ``begin`` before the call and ``end`` after it. The main
-    process reads how long the call has run. Reads are not synchronized with
-    writes; a torn read only affects a log line.
+    The worker calls ``begin`` before the call and ``end`` after it, and
+    ``advance`` when it got work done. The main process reads how long the call
+    has run. Reads are not synchronized with writes; a torn read only affects a
+    log line.
     """
 
     def __init__(self, ctx: Any = multiprocessing):
         self._started = ctx.RawValue("d", 0.0)
         self._path = ctx.RawArray("c", PATH_BYTES)
-        self._done = ctx.RawValue("Q", 0)
+        self._progress = ctx.RawValue("Q", 0)
 
     def begin(self, path: str) -> None:
         self._path.value = path.encode(errors="replace")[: PATH_BYTES - 1]
@@ -32,7 +33,10 @@ class OpWatch:
 
     def end(self) -> None:
         self._started.value = 0.0
-        self._done.value += 1
+
+    def advance(self) -> None:
+        """Records real progress, such as a deleted file. A call that returned is none."""
+        self._progress.value += 1
 
     def clear(self) -> None:
         """Forgets a call left open by a worker that was stopped during it."""
@@ -46,9 +50,9 @@ class OpWatch:
     def path(self) -> str:
         return self._path.value.decode(errors="replace")
 
-    def done(self) -> int:
-        """Calls finished so far, across every worker that used this watch."""
-        return self._done.value
+    def progress(self) -> int:
+        """How often a worker advanced, across every worker that used this watch."""
+        return self._progress.value
 
 
 def watched(watch: OpWatch | None, path: str, call: Callable[[str], Any]) -> Any:
@@ -63,14 +67,14 @@ def watched(watch: OpWatch | None, path: str, call: Callable[[str], Any]) -> Any
 
 
 class StallGuard:
-    """Replaces a worker whose filesystem call runs longer than timeout, once per stall.
+    """Replaces a worker whose filesystem call runs longer than timeout, once until it makes progress.
 
     On a stall the worker is killed and replaced only after it has exited.
     It gets SIGKILL, not SIGTERM: a forked worker inherits the evictor's
     SIGTERM handler, which would shut the whole evictor down. If the worker
-    cannot be stopped, or its replacement stalls before finishing a call, the
+    cannot be stopped, or its replacement stalls before it makes progress, the
     guard reports it unhealthy and only keeps watching, so a broken mount does
-    not cause a restart loop. It logs when the stalled call returns.
+    not cause a restart loop. Progress ends both and allows the next restart.
     """
 
     def __init__(self, name: str, watch: OpWatch, timeout: float, logger: logging.Logger, join_timeout: float = 5.0):
@@ -80,27 +84,25 @@ class StallGuard:
         self.logger = logger
         self.join_timeout = join_timeout
         self.unhealthy = False
-        self._replaced_at_done: int | None = None
+        self._restarted_at: int | None = None  # the watch's progress at the last restart
 
     def check(self, process: Any, start_replacement: Callable[[], Any], now: float | None = None) -> Any:
         """Returns the worker process to keep: process, or a replacement started by start_replacement."""
         if self.timeout <= 0:
             return process
-        now = time.monotonic() if now is None else now
-        stalled_for = self.watch.stalled_for(now)
-        if stalled_for < self.timeout:
+        progress = self.watch.progress()
+        if self._restarted_at is not None and progress > self._restarted_at:
+            self._restarted_at = None
             if self.unhealthy:
-                self.logger.info("%s recovered: its stalled filesystem call returned", self.name)
+                self.logger.info("%s recovered: it makes progress again", self.name)
                 self.unhealthy = False
-            if self._replaced_at_done is not None and self.watch.done() > self._replaced_at_done:
-                self._replaced_at_done = None
-            return process
-        if self.unhealthy:
+        stalled_for = self.watch.stalled_for(time.monotonic() if now is None else now)
+        if stalled_for < self.timeout or self.unhealthy:
             return process
         path = self.watch.path()
-        if self._replaced_at_done is not None:
+        if self._restarted_at is not None:
             self.logger.error(
-                "%s replacement stalled for %.0fs on %s before finishing a call; not replacing it again",
+                "%s is unhealthy: its replacement stalled for %.0fs on %s without progress; not replacing it again",
                 self.name,
                 stalled_for,
                 path,
@@ -108,12 +110,16 @@ class StallGuard:
             self.unhealthy = True
             return process
         self.logger.error("%s stalled for %.0fs on %s; replacing it", self.name, stalled_for, path)
+        # Counted before the kill: if the worker exits only after the join, the
+        # main loop finds it dead and starts the replacement itself.
+        self._restarted_at = progress
         process.kill()
         process.join(self.join_timeout)
         if process.is_alive():
-            self.logger.error("%s did not exit after SIGKILL (blocked in the kernel); not replacing it", self.name)
+            self.logger.error(
+                "%s is unhealthy: it did not exit after SIGKILL (blocked in the kernel); not replacing it", self.name
+            )
             self.unhealthy = True
             return process
-        self._replaced_at_done = self.watch.done()
         self.watch.clear()
         return start_replacement()

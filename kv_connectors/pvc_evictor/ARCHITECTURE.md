@@ -107,8 +107,14 @@ shutdown_event = multiprocessing.Event()  # Main → All processes
 
 # Queues (pipes with pickling)
 deletion_queue = multiprocessing.Queue(maxsize=10000)  # Crawlers → Deleter
-result_queue = multiprocessing.Queue()  # All → Main
+result_queue = PipeQueue()  # All → Main
+folder_queue = PipeQueue()  # Crawlers, Deleter → Folder Cleaner
 ```
+
+A killed writer cannot break a `PipeQueue` (`utils/pipe_queue.py`): each item is
+one atomic write to a pipe, without the lock and the background thread of
+`multiprocessing.Queue`. The main process may kill a stalled deleter, so the
+deleter writes to no other queue.
 
 ### Communication Patterns
 

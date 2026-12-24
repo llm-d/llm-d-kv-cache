@@ -27,6 +27,7 @@ from utils.logging_helpers import (
     AGGREGATED_LOGGING_INTERVAL_SECONDS,
     log_aggregated_stats,
 )
+from utils.pipe_queue import PipeQueue
 from utils.stall import OpWatch, StallGuard
 from utils.system import setup_logging
 
@@ -52,18 +53,23 @@ class PVCEvictor:
         # - shutdown_event: multiprocessing.Event - shared boolean flag, all processes check this in their loops
         # - deletion_event: multiprocessing.Event - shared boolean flag, activator controls deleter via this
         # - deletion_queue: multiprocessing.Queue - FIFO queue, crawlers put files, deleter gets files
-        # - result_queue: multiprocessing.Queue - FIFO queue, deleter reports progress to main
+        # - result_queue: PipeQueue - FIFO queue, all processes report to main
+        # - folder_queue: PipeQueue - FIFO queue, crawlers and deleter put emptied folders, folder cleaner gets them
         # Events use shared memory, queues use pipes with pickling
+        #
+        # The main process may kill the deleter during a stat or unlink. It writes
+        # only to the two PipeQueues, which stay usable for the others then, and
+        # never reads deletion_queue during such a call.
 
         # Initialize shared objects for IPC
         self.deletion_event = multiprocessing.Event()  # Activator controls Deleter, Crawlers check this
         self.deletion_queue = multiprocessing.Queue(maxsize=config.file_queue_maxsize)  # Crawlers → Deleter
-        self.result_queue = multiprocessing.Queue()  # Deleter → Main
+        self.result_queue = PipeQueue()  # All processes → Main
         self.shutdown_event = multiprocessing.Event()  # All processes check this
 
         # Folder Cleanup background Queue
         if config.enable_dir_cleanup:
-            self.folder_queue = multiprocessing.Queue(maxsize=config.file_queue_maxsize)
+            self.folder_queue = PipeQueue()
         else:
             self.folder_queue = None
 

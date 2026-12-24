@@ -4,7 +4,6 @@ import contextlib
 import json
 import logging
 import multiprocessing
-import multiprocessing.queues
 import os
 import re
 import time
@@ -101,7 +100,8 @@ def delete_batch(
     folder_queue (if provided) so the folder cleaner can reap it once empty.
 
     Each stat and unlink is recorded on op_watch (if provided) so the main
-    process can tell a call that never returns from an idle deleter.
+    process can tell a call that never returns from an idle deleter, and each
+    deleted file (in a dry run, each file it would delete) as progress.
 
     Returns: (files_deleted, bytes_freed, deleted_paths)
     """
@@ -126,6 +126,8 @@ def delete_batch(
             continue
         cold += 1
         if dry_run:
+            if op_watch is not None:
+                op_watch.advance()
             continue
         try:
             watched(op_watch, path_str, os.unlink)
@@ -136,6 +138,8 @@ def delete_batch(
             continue
         deleted_paths.append(path_str)
         freed += stat.st_size
+        if op_watch is not None:
+            op_watch.advance()
 
     if hot_skipped:
         logger.info("Skipped %d recently accessed candidates in deletion batch", hot_skipped)
@@ -376,9 +380,6 @@ def deleter_process(
     except Exception as e:
         logger.exception(f"Deleter P{process_num} error: {e}")
     finally:
-        if shutdown_event.is_set() and isinstance(folder_queue, multiprocessing.queues.Queue):
-            # The folder cleaner stops too, so do not wait at exit for it to read.
-            folder_queue.cancel_join_thread()
         logger.info(
             f"Deleter P{process_num} stopping - deleted {total_files_deleted} files, "
             f"{total_bytes_freed / (1024**3):.2f}GB"

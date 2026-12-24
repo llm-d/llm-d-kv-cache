@@ -147,3 +147,42 @@ def test_stalled_deleter_is_replaced_once(tmp_path, monkeypatch):
     deleters = [p for p in FakeProcess.instances if p.name.startswith("Deleter")]
     assert len(deleters) == 2, "stalled deleter was not replaced exactly once"
     assert deleters[1].args[-1] is evictor.deleter_watch
+
+
+class LateExitResultQueue:
+    """The first deleter outlives the wait after SIGKILL, and its replacement stalls too."""
+
+    def __init__(self, evictor):
+        self.evictor = evictor
+        self.steps = 0
+
+    def get(self, timeout=None):
+        self.steps += 1
+        if self.steps == 2:
+            next(p for p in FakeProcess.instances if p.name.startswith("Deleter")).alive = False
+        else:
+            self.evictor.deleter_watch.begin("/kv/stuck.bin")
+            self.evictor.deleter_watch._started.value -= 600
+        if self.steps == 5:
+            self.evictor.running = False
+        raise queue.Empty
+
+
+def test_deleter_that_exits_late_is_replaced_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("PVC_MOUNT_PATH", str(tmp_path))
+    monkeypatch.setenv("NUM_CRAWLER_PROCESSES", "1")
+    monkeypatch.setenv("ENABLE_DIR_CLEANUP", "false")
+    monkeypatch.setattr(evictor_module.signal, "signal", lambda *_: None)
+    evictor = evictor_module.PVCEvictor(Config.from_env())
+
+    FakeProcess.instances = []
+    monkeypatch.setattr(FakeProcess, "kill", lambda self: None)
+    monkeypatch.setattr(evictor_module.multiprocessing, "Process", FakeProcess)
+    monkeypatch.setattr(evictor_module, "PROCESS_HEALTH_CHECK_INTERVAL_SECONDS", 0.0)
+    evictor.result_queue = LateExitResultQueue(evictor)
+
+    evictor.run()
+
+    deleters = [p for p in FakeProcess.instances if p.name.startswith("Deleter")]
+    assert len(deleters) == 2
+    assert evictor.deleter_guard.unhealthy

@@ -7,6 +7,7 @@ import time
 import pytest
 from processes.crawler import crawler_process
 from processes.deleter import deleter_process
+from utils.pipe_queue import PipeQueue
 
 # More paths than a pipe buffers, so the queue's feeder thread cannot flush them.
 ITEMS = 1500
@@ -29,14 +30,14 @@ def _cold_files(root, count, per_dir):
         os.utime(path, (1, 1))
 
 
-def _assert_exits_on_shutdown(process, filled, shutdown_event, feed=(), into=None):
+def _assert_exits_on_shutdown(process, unread, shutdown_event, feed=(), into=None):
     process.start()
     try:
         for item in feed:  # after start(), so that fork sees no feeder thread
             into.put(item)
         deadline = time.monotonic() + 30
-        while not filled.full():
-            assert time.monotonic() < deadline, "queue never filled"
+        while not unread():
+            assert time.monotonic() < deadline, "nothing was queued"
             time.sleep(0.05)
         shutdown_event.set()
         process.join(10)
@@ -52,8 +53,7 @@ def _assert_exits_on_shutdown(process, filled, shutdown_event, feed=(), into=Non
 def test_crawler_exits_with_unread_queue(tmp_path, unread):
     deletion, shutdown = multiprocessing.Event(), multiprocessing.Event()
     files = multiprocessing.Queue(maxsize=ITEMS)
-    folders = multiprocessing.Queue(maxsize=ITEMS)
-    results = multiprocessing.Queue()  # must outlive start() under spawn
+    folders, results = PipeQueue(), PipeQueue()  # must outlive start() under spawn
     if unread == "files":
         _cold_files(tmp_path, ITEMS, per_dir=ITEMS)
         deletion.set()
@@ -65,19 +65,18 @@ def test_crawler_exits_with_unread_queue(tmp_path, unread):
         target=crawler_process,
         args=(0, (0, 15), tmp_path, CONFIG, deletion, files, results, shutdown, folders),
     )
-    _assert_exits_on_shutdown(process, files if unread == "files" else folders, shutdown)
+    _assert_exits_on_shutdown(process, files.full if unread == "files" else folders._reader.poll, shutdown)
 
 
 def test_deleter_exits_with_unread_folder_queue(tmp_path):
     deletion, shutdown = multiprocessing.Event(), multiprocessing.Event()
     deletion.set()
     files = multiprocessing.Queue()
-    folders = multiprocessing.Queue(maxsize=ITEMS)
-    results = multiprocessing.Queue()
+    folders, results = PipeQueue(), PipeQueue()
     _cold_files(tmp_path, ITEMS, per_dir=1)
     files.cancel_join_thread()  # a failing deleter must not hang pytest too
     process = multiprocessing.Process(
         target=deleter_process,
         args=(1, tmp_path, CONFIG, deletion, files, results, shutdown, folders),
     )
-    _assert_exits_on_shutdown(process, folders, shutdown, map(str, tmp_path.rglob("*.bin")), files)
+    _assert_exits_on_shutdown(process, folders._reader.poll, shutdown, map(str, tmp_path.rglob("*.bin")), files)
