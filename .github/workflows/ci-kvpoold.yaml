@@ -80,9 +80,9 @@ jobs:
         run: make manifests
 
   # The DaemonSet names this image; without a build, nothing produces it. This
-  # job only checks that it builds: it never pushes. ci-release.yaml publishes
-  # the version the DaemonSet names, from a git tag, so every image a node
-  # pulls comes from a release (docs/deployment.md, Images).
+  # job only checks that it builds: it never pushes. ci-release-kvpoold.yaml
+  # publishes the version the DaemonSet names, from a git tag, so every image a
+  # node pulls comes from a release (docs/deployment.md, Images).
   image:
     runs-on: ubuntu-latest
     steps:

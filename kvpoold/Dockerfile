@@ -17,8 +17,9 @@
 #
 #   cd kvpoold && make docker-build    # ghcr.io/llm-d/kvpoold:<version>
 #
-# The version is the one deploy/daemonset.yaml names, which ci-release.yaml
-# publishes from a git tag; see docs/deployment.md, Images.
+# The version is the one deploy/daemonset.yaml names, which
+# ci-release-kvpoold.yaml publishes from a git tag; see docs/deployment.md,
+# Images.
 #
 # The server owns the pool's records and creates the region's files; it never
 # copies KV data and never touches the GPU, so torch is the CPU build here and

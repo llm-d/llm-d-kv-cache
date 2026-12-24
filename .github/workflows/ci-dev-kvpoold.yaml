@@ -1,0 +1,68 @@
+name: CI - Dev - kvpoold Image
+
+# A build of the pool server's image for every push to main that changes what
+# goes into it. Each build is tagged twice:
+#
+#   ghcr.io/llm-d/kvpoold:sha-<short commit>   names that build for good
+#   ghcr.io/llm-d/kvpoold:main                 moves to the newest build of main
+#
+# A manual dispatch on another branch builds that branch under its `sha-` tag
+# only, so `main` never names unmerged code. In a fork the image goes to the
+# fork owner's registry, ghcr.io/<owner>/kvpoold.
+#
+# To run or roll back to a given commit's server, pin its `sha-` tag. Nothing
+# here publishes a release: deploy/daemonset.yaml names a release tag, which
+# only ci-release-kvpoold.yaml publishes (docs/deployment.md, Images).
+
+on:
+  push:
+    branches:
+      - main
+    # What the image is built from. Docs, tests and the example manifests do
+    # not change it.
+    paths:
+      - 'kvpoold/kvpoold/**'
+      - 'kvpoold/pyproject.toml'
+      - 'kvpoold/Dockerfile'
+      - 'kvpoold/deploy/vllm.env'
+      - '.github/workflows/ci-dev-kvpoold.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+jobs:
+  docker-build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+
+      - name: Set tag name
+        id: tag
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Build and push image
+        uses: ./.github/actions/docker-build-and-push
+        with:
+          tag: ${{ steps.tag.outputs.tag }}
+          additional-tags: ${{ github.ref == 'refs/heads/main' && 'main' || '' }}
+          image-name: kvpoold
+          registry: ghcr.io/${{ github.repository_owner }}
+          github-token: ${{ github.token }}
+          context: kvpoold
+          # Relative to the repository root, not to the context: the action runs
+          # `docker buildx build -f` from there.
+          dockerfile: kvpoold/Dockerfile
+          # Not arm64: the vLLM wheel the Dockerfile installs from
+          # wheels.vllm.ai is x86_64 only (docs/upstream-versions.md).
+          platform: linux/amd64
+
+      - name: Run Trivy scan
+        uses: ./.github/actions/trivy-scan
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/kvpoold:${{ steps.tag.outputs.tag }}

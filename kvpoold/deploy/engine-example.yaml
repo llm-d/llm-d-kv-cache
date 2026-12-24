@@ -19,8 +19,9 @@
 # directory with `oc apply -k`, not this file alone. Both sides must run the
 # same vLLM: they split the region into the same segment files.
 #
-# The kvpoold package comes from the git tag KVPOOLD_REF names, which is the
-# release of the same version as the server's image in daemonset.yaml.
+# The kvpoold package comes from the repository KVPOOLD_REPO names, at the git
+# tag KVPOOLD_REF names, which is the release of the same version as the
+# server's image in daemonset.yaml.
 #
 # Apply service-account.yaml first: the pod below runs as that ServiceAccount.
 
@@ -97,7 +98,7 @@ spec:
               # The kvpoold package, which registers KVPooldOffloadingSpec with
               # vLLM.
               pip install --no-deps --quiet \
-                "https://github.com/llm-d/llm-d-kv-cache/archive/${KVPOOLD_REF}.zip#subdirectory=kvpoold"
+                "https://github.com/${KVPOOLD_REPO}/archive/${KVPOOLD_REF}.zip#subdirectory=kvpoold"
 
               python3 - <<'EOF'
               import os
@@ -139,11 +140,13 @@ spec:
             # another one (docs/deployment.md, The chunk size).
             - name: MODEL
               value: meta-llama/Llama-3.1-8B-Instruct
-            # The git ref of llm-d/llm-d-kv-cache whose kvpoold/ is installed:
+            # The GitHub repository and git ref whose kvpoold/ is installed:
             # the release tag of the server's version (docs/deployment.md,
-            # Images). Any other tag or commit works too.
+            # Images). `make dev-deploy` points both at a fork's commit.
+            - name: KVPOOLD_REPO
+              value: llm-d/llm-d-kv-cache
             - name: KVPOOLD_REF
-              value: kvpoold-v0.1.0
+              value: kvpoold-v0.2.0
             # Every engine on the node must use the same seed, or their keys
             # differ and no engine hits another's chunks.
             - name: PYTHONHASHSEED

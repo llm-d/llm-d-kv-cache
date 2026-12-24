@@ -1,0 +1,88 @@
+name: CI - Release - kvpoold Image
+
+# The pool server's image, ghcr.io/llm-d/kvpoold, published from
+# `kvpoold-v<version>` tags only: a GitHub release does not rebuild it. Why it
+# has its own tags, and how to release: docs/deployment.md, Images.
+
+on:
+  push:
+    tags:
+      - 'kvpoold-v*'
+  workflow_dispatch:  # Re-run a failed release, on its tag
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+jobs:
+  docker-build-and-push:
+    # Skip a manual dispatch that is not on a `kvpoold-v` tag.
+    if: startsWith(github.ref, 'refs/tags/kvpoold-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+
+      # kvpoold-v1.2.3 publishes image tag v1.2.3. Every file that names the
+      # image must name that tag, or the job stops before it builds.
+      - name: Check the files that name the image
+        id: tag
+        run: |
+          tag="${GITHUB_REF##refs/tags/kvpoold-}"
+          daemonset="$(sed -n 's|^ *image: ghcr.io/llm-d/kvpoold:||p' kvpoold/deploy/daemonset.yaml)"
+          makefile="$(sed -n 's|^TAG ?= ||p' kvpoold/Makefile)"
+          engine="$(grep -A1 'name: KVPOOLD_REF' kvpoold/deploy/engine-example.yaml | sed -n 's|^ *value: kvpoold-||p')"
+          fail=0
+          for check in \
+            "kvpoold/deploy/daemonset.yaml:image tag:${daemonset}" \
+            "kvpoold/Makefile:TAG:${makefile}" \
+            "kvpoold/deploy/engine-example.yaml:KVPOOLD_REF version:${engine}"; do
+            IFS=: read -r file what value <<< "${check}"
+            if [[ "${value}" != "${tag}" ]]; then
+              echo "::error file=${file}::${what} is '${value}', not '${tag}'"
+              fail=1
+            fi
+          done
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          exit "${fail}"
+        shell: bash
+
+      # A release tag names one image for good: nodes pull it once and never
+      # again (imagePullPolicy: IfNotPresent). A re-run of a release that
+      # already published stops here instead of moving the tag to a new build.
+      - name: Check the release is not published yet
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/kvpoold:${{ steps.tag.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          if docker buildx imagetools inspect "${IMAGE}" > /dev/null 2>&1; then
+            echo "::error::${IMAGE} is already published; release a new version instead"
+            exit 1
+          fi
+        shell: bash
+
+      - name: Build and push image
+        uses: ./.github/actions/docker-build-and-push
+        with:
+          tag: ${{ steps.tag.outputs.tag }}
+          image-name: kvpoold
+          registry: ghcr.io/${{ github.repository_owner }}
+          # The job's own token, as in llm-d-router's build workflow: the job
+          # grants packages: write, so no long-lived registry secret is needed.
+          github-token: ${{ github.token }}
+          context: kvpoold
+          # Relative to the repository root, not to the context: the action runs
+          # `docker buildx build -f` from there, so `Dockerfile` would build the
+          # repository's own image.
+          dockerfile: kvpoold/Dockerfile
+          # Not arm64: the vLLM wheel the Dockerfile installs from
+          # wheels.vllm.ai is x86_64 only (docs/upstream-versions.md).
+          platform: linux/amd64
+
+      - name: Run Trivy scan
+        uses: ./.github/actions/trivy-scan
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/kvpoold:${{ steps.tag.outputs.tag }}

@@ -58,10 +58,11 @@ spec:
       #     effect: NoSchedule
       containers:
         - name: kvpoold
-          # The version this manifest is written for. ci-release.yaml publishes
-          # it from the git tag `kvpoold-v0.1.0`, and `make docker-build` builds
-          # it locally under the same image tag (docs/deployment.md, Images).
-          image: quay.io/omerpaz95/kvpoold:v0.2.0
+          # The release this manifest is written for. ci-release-kvpoold.yaml
+          # publishes it from the git tag `kvpoold-v0.2.0`, and
+          # `make docker-build` builds it locally under the same image tag
+          # (docs/deployment.md, Images).
+          image: ghcr.io/llm-d/kvpoold:v0.2.0
           imagePullPolicy: IfNotPresent
           args:
             - --pool-bytes

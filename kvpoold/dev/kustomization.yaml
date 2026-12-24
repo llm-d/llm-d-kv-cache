@@ -1,0 +1,71 @@
+# deploy/ with a branch under test in place of the release: the server's image,
+# and the repository and commit the engine installs the kvpoold package from.
+#
+#   cd kvpoold && make dev-deploy DEV_IMAGE=quay.io/<you>/kvpoold
+#
+# The values come from dev.env, which `make dev-deploy` writes and git ignores,
+# so this file and deploy/ never name a personal registry or commit
+# (docs/deployment.md, Testing a branch).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../deploy
+
+# Only the source of the replacements below: the local-config annotation keeps
+# it out of what kustomize outputs, so it is never applied.
+configMapGenerator:
+  - name: kvpoold-dev
+    envs:
+      - dev.env
+    options:
+      disableNameSuffixHash: true
+      annotations:
+        config.kubernetes.io/local-config: "true"
+
+# A rebuilt image is pushed under the same tag; under IfNotPresent a node would
+# keep the build it pulled first.
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: kvpoold
+      spec:
+        template:
+          spec:
+            containers:
+              - name: kvpoold
+                imagePullPolicy: Always
+
+replacements:
+  - source:
+      kind: ConfigMap
+      name: kvpoold-dev
+      fieldPath: data.IMAGE
+    targets:
+      - select:
+          kind: DaemonSet
+          name: kvpoold
+        fieldPaths:
+          - spec.template.spec.containers.[name=kvpoold].image
+  - source:
+      kind: ConfigMap
+      name: kvpoold-dev
+      fieldPath: data.KVPOOLD_REPO
+    targets:
+      - select:
+          kind: Deployment
+          name: vllm-engine
+        fieldPaths:
+          - spec.template.spec.containers.[name=vllm].env.[name=KVPOOLD_REPO].value
+  - source:
+      kind: ConfigMap
+      name: kvpoold-dev
+      fieldPath: data.KVPOOLD_REF
+    targets:
+      - select:
+          kind: Deployment
+          name: vllm-engine
+        fieldPaths:
+          - spec.template.spec.containers.[name=vllm].env.[name=KVPOOLD_REF].value
