@@ -442,6 +442,46 @@ def test_mixed_batch_only_reports_cold_files_to_events_and_folder_cleaner(tmp_pa
     assert "Skipped 1 recently accessed candidates in deletion batch" in caplog.text
 
 
+def test_partial_delete_failure_reports_the_files_it_removed(tmp_path, monkeypatch):
+    now = 2_000_000_000.0
+    monkeypatch.setattr(_deleter.time, "time", lambda: now)
+    cache = tmp_path / "models"
+    _write_config(cache, "model_aaaaaaaaaaaa", "model")
+    directory = cache / "model_aaaaaaaaaaaa_r0" / "abc" / "de_g0"
+    directory.mkdir(parents=True)
+    removable = directory / "0000000000000001.bin"
+    removable.write_bytes(b"cache")
+    # os.unlink cannot remove a directory, so one path of the batch fails
+    # while the other is removed.
+    stuck = directory / "0000000000000002.bin"
+    stuck.mkdir()
+    for path in (removable, stuck):
+        os.utime(path, (now - 7200, now - 7200))
+    publisher, results = RecordingPublisher(), FakeQueue()
+    folders = types.SimpleNamespace(items=[])
+    folders.put_nowait = folders.items.append
+
+    deleted, freed, _ = delete_file_batch(
+        [str(removable), str(stuck)],
+        False,
+        logging.getLogger("test"),
+        "P1",
+        0,
+        0,
+        None,
+        results,
+        folder_queue=folders,
+        event_publisher=publisher,
+        cache_path=str(cache),
+    )
+
+    assert not removable.exists() and stuck.exists()
+    assert (deleted, freed) == (1, 5)
+    assert publisher.calls == [("model", [1])]
+    assert folders.items == [str(directory)]
+    assert results.items == [("progress", 1, 5)]
+
+
 @pytest.mark.parametrize("flush", ["full", "partial", "shutdown"])
 def test_deleter_process_passes_custom_threshold_on_every_flush(tmp_path, monkeypatch, flush):
     now = 2_000_000_000.0
