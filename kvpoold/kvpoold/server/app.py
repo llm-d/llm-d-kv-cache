@@ -1,0 +1,352 @@
+# Copyright 2025 The llm-d Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The pool server's request loop.
+
+One thread serves every engine on the node through one ROUTER socket. Each
+engine process has a DEALER to it. A message
+arrives as the sender's identity (routing id), an empty delimiter and one msgpack payload,
+and a reply goes back the same way.
+
+Start and stop: at start, the server removes the region files an earlier
+instance left in the region directory, then creates the pool's records and its
+region, pre-faulting every page, and only then binds its socket, so engines
+cannot reach it before the pool exists. The region holds ``pool_bytes //
+kv_bytes_per_chunk`` chunks of the configured chunk size, and an attach with
+another chunk size is refused. Engines that hold the earlier instance's region
+must be restarted. The server's ``serve`` loops until it is told to stop, and
+``close`` closes the sockets; the region's files stay.
+"""
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+
+import msgspec
+import zmq
+from vllm.utils.network_utils import make_zmq_socket
+
+from kvpoold.api.v1 import (
+    HEARTBEAT_IVL_MS,
+    HEARTBEAT_TIMEOUT_MS,
+    PROTOCOL_VERSION,
+    Attach,
+    AttachOk,
+    CommitHits,
+    Committed,
+    CompleteTransfers,
+    FromServer,
+    Leave,
+    Lookup,
+    LookupOk,
+    NoSpace,
+    NotCommitted,
+    PrepareLoad,
+    PrepareStore,
+    Probe,
+    Reclaim,
+    Refused,
+    Release,
+    Request,
+    RequestFinished,
+    ShmFileRegion,
+    StoreSpec,
+    ToServer,
+    UnknownClient,
+)
+from kvpoold.server.clients import ClientContext
+from kvpoold.server.config import ServerConfig
+from kvpoold.server.pool import Pool
+from kvpoold.server.region import create_region, remove_region_files
+
+logger = logging.getLogger(__name__)
+
+PROBES_MISSED_LIMIT = 3
+"""How many probes in a row a scheduler may miss before the server treats it as
+gone. Times the sweep interval, this is longer than a reconnect takes."""
+
+
+class KVPooldServer:
+    def __init__(self, config: ServerConfig, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self.config = config
+        self._clock = clock
+        self._sweep_interval = min(1.0, config.lease_seconds / 4)
+        self._next_sweep = float("-inf")
+        # The records first: a cache policy that cannot start costs no pre-fault.
+        self.pool = Pool(
+            config.num_chunks,
+            config.cache_policy,
+            config.lease_seconds,
+            config.transfer_timeout_seconds,
+            cache_policy_module_path=config.cache_policy_module_path,
+        )
+        # A new instance starts a new region, so the files of an earlier one are of no use.
+        remove_region_files(config.region_dir)
+        self.region: ShmFileRegion = create_region(config.region_dir, config.num_chunks, config.kv_bytes_per_chunk)
+        logger.info(
+            "Created the region: %d chunks of %d bytes in %d files",
+            self.region.num_chunks,
+            self.region.kv_bytes_per_chunk,
+            len(self.region.segments),
+        )
+        self._client_id_by_identity: dict[bytes, str] = {}
+        """Each client's request-sending connection's routing id (zmq identity), to
+        the client id. A GPU worker sends nothing after its attach, so it has no entry."""
+
+        self._zmq_ctx = zmq.Context()
+        self._router = make_zmq_socket(self._zmq_ctx, config.address, zmq.ROUTER, bind=True, linger=0)
+        # A send to a routing id with no connection fails instead of being dropped,
+        # which is how a probe learns that a scheduler is gone.
+        self._router.setsockopt(zmq.ROUTER_MANDATORY, 1)
+        self._router.setsockopt(zmq.HEARTBEAT_IVL, HEARTBEAT_IVL_MS)
+        self._router.setsockopt(zmq.HEARTBEAT_TIMEOUT, HEARTBEAT_TIMEOUT_MS)
+        self._encoder = msgspec.msgpack.Encoder()
+        self._decoder = msgspec.msgpack.Decoder(ToServer)
+
+    @property
+    def clients(self) -> dict[str, ClientContext]:
+        return self.pool.clients
+
+    # --- Loop ---------------------------------------------------------------
+
+    def serve(self, stop: threading.Event, poll_ms: int = 100) -> None:
+        """Serve until ``stop`` is set."""
+        logger.info("pool server serving")
+        while not stop.is_set():
+            self.poll(poll_ms)
+            self.sweep_if_due()
+
+    def sweep_if_due(self) -> None:
+        """Run the pool's sweep if ``_sweep_interval`` has passed, send the
+        ``Reclaim`` messages it starts, and probe every attached scheduler."""
+        now = self._clock()
+        if now < self._next_sweep:
+            return
+        self._next_sweep = now + self._sweep_interval
+        # Log a failed sweep and retry next interval, rather than stop the server.
+        try:
+            self.pool.sweep(now)
+            for client_id, call_id in self.pool.reclaims:
+                self._send_reclaim(client_id, call_id)
+            self._probe_all(now)
+        except Exception:
+            logger.exception("The sweep failed")
+
+    def _probe_all(self, now: float) -> None:
+        """Probe each attached scheduler. One whose connection is gone for
+        ``PROBES_MISSED_LIMIT`` probes in a row is moved to ``departed``."""
+        for identity, client_id in list(self._client_id_by_identity.items()):
+            client = self.clients.get(client_id)
+            if client is None:
+                continue
+            sent = self._send_to(identity, Probe())
+            if sent is None:
+                continue  # the queue is full, so the connection is there
+            client.probes_missed = 0 if sent else client.probes_missed + 1
+            if client.probes_missed >= PROBES_MISSED_LIMIT:
+                logger.warning("Scheduler of %s is gone; holding its records until they expire", client_id)
+                del self._client_id_by_identity[identity]
+                self.pool.disconnect_client(client_id, now)
+
+    def _send_reclaim(self, client_id: str, call_id: int) -> None:
+        """Send a ``Reclaim`` for one of the engine's calls."""
+        for identity, served in self._client_id_by_identity.items():
+            if served == client_id:
+                self._send_to(identity, Reclaim(call_id=call_id))
+                return
+        logger.warning("Could not reclaim %d from %s: it has no request connection", call_id, client_id)
+
+    def poll(self, timeout_ms: int) -> int:
+        """Wait up to ``timeout_ms`` for messages, handle every pending one, and
+        return how many were handled."""
+        if not self._router.poll(timeout_ms, zmq.POLLIN):
+            return 0
+        handled = 0
+        while True:
+            try:
+                frames = self._router.recv_multipart(zmq.NOBLOCK)
+            except zmq.Again:
+                break
+            self.sweep_if_due()
+            if len(frames) != 3 or frames[1] != b"":
+                logger.warning("Dropped a message with a malformed envelope (%d frames)", len(frames))
+                continue
+            identity, _, payload = frames
+            self._handle(identity, payload)
+            handled += 1
+        # The manager's counters are per batch and are reset when they are read,
+        # so read them once a batch.
+        # TODO: export these as the server's stats instead of dropping them.
+        self.pool.get_stats()
+        return handled
+
+    def close(self) -> None:
+        """Close the sockets. The region's files stay."""
+        self._router.close(linger=0)
+        self._zmq_ctx.destroy(linger=0)
+
+    # --- Dispatch -----------------------------------------------------------
+
+    def _handle(self, identity: bytes, payload: bytes) -> None:
+        try:
+            message = self._decoder.decode(payload)
+        except (msgspec.DecodeError, msgspec.ValidationError):
+            logger.warning("Dropped a message that does not decode", exc_info=True)
+            return
+
+        if isinstance(message, Attach):
+            self._send_to(identity, self._on_attach(identity, message))
+            return
+
+        client = self._client(identity)
+        if client is None:
+            # Requests are answered so the sender knows it is not attached;
+            # notices from a process that has not attached are dropped.
+            if isinstance(message, Request):
+                self._send_to(identity, UnknownClient(call_id=message.call_id))
+            return
+        # Any message proves the scheduler's connection is there.
+        client.probes_missed = 0
+
+        try:
+            reply = self._serve(client, message)
+        except Exception:
+            logger.exception("Failed to serve %s from %s", type(message).__name__, client.client_id)
+            if not isinstance(message, Request):
+                return
+            reply = Refused(call_id=message.call_id, reason="the pool server failed to serve it")
+        if reply is not None:
+            self._send_to(identity, reply)
+
+    def _client(self, identity: bytes) -> ClientContext | None:
+        client_id = self._client_id_by_identity.get(identity)
+        return self.clients.get(client_id) if client_id is not None else None
+
+    def _send_to(self, identity: bytes, message: FromServer) -> bool | None:
+        """Send ``message`` to the connection ``identity`` names. Return True if it
+        was sent, False if that connection is gone, and None if its queue is full."""
+        try:
+            self._router.send_multipart([identity, b"", self._encoder.encode(message)], flags=zmq.NOBLOCK)
+        except zmq.Again:
+            return None
+        except zmq.ZMQError as e:
+            if e.errno != zmq.EHOSTUNREACH:
+                raise
+            return False
+        return True
+
+    def _serve(self, client: ClientContext, message: ToServer) -> FromServer | None:
+        """Serve one message from an attached client; return the reply to a
+        request, or None for a notice."""
+        pool = self.pool
+        now = self._clock()
+        match message:
+            case Lookup():
+                result = pool.lookup(client, message.req_id, message.key)
+                return LookupOk(call_id=message.call_id, result=result.name.lower())
+            case CommitHits():
+                chunk_ids = pool.commit_hits(
+                    client, message.req_id, message.keys, commit_call_id=message.call_id, now=now
+                )
+                if chunk_ids is None:
+                    return NotCommitted(call_id=message.call_id)
+                return Committed(call_id=message.call_id, chunk_ids=chunk_ids)
+            case PrepareLoad():
+                loaded = pool.prepare_load(
+                    client,
+                    message.req_id,
+                    message.keys,
+                    message.positions,
+                    commit_call_id=message.commit_call_id,
+                    now=now,
+                )
+                if not loaded:
+                    logger.warning("%s loaded keys its commit did not pin; the load was not recorded", client.client_id)
+            case PrepareStore():
+                stored = pool.prepare_store(
+                    client,
+                    message.req_id,
+                    message.keys,
+                    message.positions,
+                    store_call_id=message.call_id,
+                    trigger=message.trigger,
+                    now=now,
+                    drain=message.drain,
+                )
+                if stored is None:
+                    return NoSpace(call_id=message.call_id)
+                keys_to_store, chunk_ids, keys_to_retry = stored
+                return StoreSpec(
+                    call_id=message.call_id,
+                    keys_to_store=keys_to_store,
+                    chunk_ids=chunk_ids,
+                    keys_to_retry=keys_to_retry,
+                )
+            case CompleteTransfers():
+                for transfer in message.transfers:
+                    if transfer.store:
+                        pool.complete_store(client, transfer.call_id, transfer.keys, transfer.success)
+                    else:
+                        # A failed load is released as a done one.
+                        pool.complete_load(client, transfer.call_id, transfer.keys)
+            case RequestFinished():
+                pool.request_finished(client, message.req_id)
+            case Release():
+                pool.release(client, message.call_id)
+            case Leave():
+                self._forget_identity(client.client_id)
+                pool.detach_client(client.client_id)
+                logger.info("%s left", client.client_id)
+        return None
+
+    # --- Attach -------------------------------------------------------------
+
+    def _on_attach(self, identity: bytes, msg: Attach) -> FromServer:
+        def refuse(reason: str) -> Refused:
+            logger.warning("Refused attach from %s (rank %s): %s", msg.client_id, msg.rank, reason)
+            return Refused(call_id=msg.call_id, reason=reason)
+
+        if msg.version != PROTOCOL_VERSION:
+            return refuse(f"protocol version {msg.version}; this pool server speaks {PROTOCOL_VERSION}")
+
+        # Every engine copies with the chunk size it sends, so one that copies in
+        # a different size would not line up with the region's chunks.
+        if msg.kv_bytes_per_chunk != self.region.kv_bytes_per_chunk:
+            return refuse(
+                f"a chunk of {msg.kv_bytes_per_chunk} bytes; the pool's chunks are "
+                f"{self.region.kv_bytes_per_chunk} bytes (kvpoold's --kv-bytes-per-chunk)"
+            )
+
+        if msg.rank is None and msg.client_id in self.pool.clients:
+            # A scheduler attaching again starts a new session, which numbers its calls
+            # from 1 again. Move the old session's records aside so the call ids cannot
+            # collide; they are freed at the transfer timeout.
+            self.pool.disconnect_client(msg.client_id, self._clock())
+        self.pool.attach_client(msg.client_id, msg.session_id if msg.rank is None else "")
+        if msg.rank is None:
+            self._forget_identity(msg.client_id)
+            self._client_id_by_identity[identity] = msg.client_id
+
+        logger.info("Attached %s (rank %s)", msg.client_id, msg.rank)
+        return AttachOk(call_id=msg.call_id, region=self.region)
+
+    def _forget_identity(self, client_id: str) -> None:
+        """Stop serving requests on the client's connection, so a new one may
+        take over: the client drops the earlier connection when it attaches again."""
+        # A node has a handful of engines, so rebuilding the map is cheaper to
+        # keep right than a reverse map kept only for an O(1) removal.
+        self._client_id_by_identity = {
+            identity: served for identity, served in self._client_id_by_identity.items() if served != client_id
+        }

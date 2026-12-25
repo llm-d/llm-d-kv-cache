@@ -1,0 +1,105 @@
+# The pool server, once per node, for the vLLM engines on that node. The
+# engines reach it through the socket in the host's /dev/shm and map the
+# region's files from the same directory, so every engine pod mounts the same
+# hostPath at the same /host-shm path and runs the same vLLM. The full
+# contract, including the OpenShift SCC, is in docs/deployment.md; an engine is
+# in engine-example.yaml beside this file.
+#
+# Apply service-account.yaml first: the pod below runs as that ServiceAccount.
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kvpoold
+  labels:
+    app.kubernetes.io/name: kvpoold
+    app.kubernetes.io/component: pool-server
+spec:
+  # A new server starts a new, empty pool, and the node's running engines
+  # serve without it, so a server is replaced only together with its engines:
+  # never roll it out automatically.
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kvpoold
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kvpoold
+        app.kubernetes.io/component: pool-server
+    spec:
+      # The ServiceAccount in service-account.yaml, which both pods name. On
+      # OpenShift its SCC grants the hostPath mount and the spc_t type
+      # (openshift-scc.yaml); on any other cluster it grants nothing, because
+      # the pod uses nothing the cluster restricts.
+      serviceAccountName: kvpoold
+      # The server talks to engines over the socket, not the network, and
+      # needs no Kubernetes API access.
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        # On SELinux nodes a container runs as container_t, which cannot create
+        # the socket or the region's files in the host's /dev/shm (tmpfs_t).
+        # Engine pods need the same type to open them. Nodes without SELinux
+        # ignore it.
+        seLinuxOptions:
+          type: spc_t
+      # Run only on the nodes that run engines: an engine reaches the server
+      # of its own node only, through the /dev/shm they share. Label them with
+      #   oc label node <node> node.llm-d/kvpoold=true
+      nodeSelector:
+        node.llm-d/kvpoold: "true"
+      # Tolerate the engine nodes' taints, e.g. on GPU nodes:
+      # tolerations:
+      #   - key: nvidia.com/gpu
+      #     operator: Exists
+      #     effect: NoSchedule
+      containers:
+        - name: kvpoold
+          # The version this manifest is written for. ci-release.yaml publishes
+          # it from the git tag `kvpoold-v0.1.0`, and `make docker-build` builds
+          # it locally under the same image tag (docs/deployment.md, Images).
+          image: ghcr.io/llm-d/kvpoold:v0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --pool-bytes
+            - "68719476736" # 64 GiB; the node's /dev/shm must have room for it
+            - --kv-bytes-per-chunk
+            - "2097152" # Llama-3.1-8B in bf16, which engine-example.yaml serves; see docs/deployment.md
+            - --address
+            - ipc:///host-shm/kvpoold.sock # each engine's kvpoold_address
+            - --region-dir
+            - /host-shm
+          resources:
+            # The pool's pages are pre-faulted into this pod at start and
+            # charged to it, so its memory is the pool plus the process itself.
+            # Requests equal limits, so the pod is not among the first evicted:
+            # evicting it loses the pool and frees none of its memory, which
+            # stays in the host's /dev/shm.
+            requests:
+              cpu: "1"
+              memory: 68Gi
+            limits:
+              cpu: "1"
+              memory: 68Gi
+          securityContext:
+            # The region's 0660 files and the socket belong to this group and
+            # are open to it only, so every engine pod this server serves must
+            # have the same gid, as its runAsGroup or in its supplementalGroups.
+            # 0 is the image's default and the group OpenShift gives every pod.
+            # The uid comes from the image (65532).
+            runAsGroup: 0
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: host-shm
+              mountPath: /host-shm
+      volumes:
+        - name: host-shm
+          hostPath:
+            path: /dev/shm
+            type: Directory
