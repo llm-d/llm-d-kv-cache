@@ -467,12 +467,10 @@ def crawler_process(
     except Exception as e:
         logger.exception(f"Crawler P{process_num} error: {e}")
     finally:
-        if shutdown_event.is_set():
-            # The consumers stop too. Queued paths are only candidates, so do not
+        if shutdown_event.is_set() and isinstance(file_queue, multiprocessing.queues.Queue):
+            # The deleter stops too. Queued paths are only candidates, so do not
             # wait at exit for someone to read them.
-            for queued in (file_queue, folder_queue):
-                if isinstance(queued, multiprocessing.queues.Queue):
-                    queued.cancel_join_thread()
+            file_queue.cancel_join_thread()
         logger.info(
             f"Crawler P{process_num} stopping - discovered {files_discovered}, "
             f"queued {files_queued}, skipped {files_skipped} (access_time), "

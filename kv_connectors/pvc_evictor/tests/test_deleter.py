@@ -483,41 +483,48 @@ def test_partial_delete_failure_reports_the_files_it_removed(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("flush", ["full", "partial", "shutdown"])
-def test_deleter_process_passes_custom_threshold_on_every_flush(tmp_path, monkeypatch, flush):
+def test_deleter_process_passes_threshold_and_watch_on_every_flush(tmp_path, monkeypatch, flush):
+    from utils.stall import OpWatch
+
     now = 2_000_000_000.0
     monkeypatch.setattr(_deleter.time, "time", lambda: now)
-    candidate = tmp_path / "candidate.bin"
-    candidate.write_bytes(b"cache")
-    # Cold under the default 60 minutes, hot under the configured 120 minutes.
-    os.utime(candidate, (now - 5400, now - 5400))
+    # Under the configured 120 minutes one file is hot, though it is cold under the default 60.
+    hot, cold = tmp_path / "hot.bin", tmp_path / "cold.bin"
+    for path, age in [(hot, 5400), (cold, 9000)]:
+        path.write_bytes(b"cache")
+        os.utime(path, (now - age, now - age))
     shutdown, deletion = threading.Event(), threading.Event()
     deletion.set()
+    candidates = [str(hot), str(cold)]
 
-    class OneCandidateQueue:
+    class CandidateQueue:
         def get(self, timeout=None):
-            shutdown.set()
-            return str(candidate)
+            if len(candidates) == 1:
+                shutdown.set()
+            return candidates.pop(0)
 
         def empty(self):
-            return flush == "partial"
+            return flush == "partial" and not candidates
 
-    results = FakeQueue()
+    results, watch = FakeQueue(), OpWatch()
     _deleter.deleter_process(
         1,
         tmp_path,
         {
-            "deletion_batch_size": 1 if flush == "full" else 100,
+            "deletion_batch_size": 2 if flush == "full" else 100,
             "dry_run": False,
             "file_access_time_threshold_minutes": 120,
         },
         deletion,
-        OneCandidateQueue(),
+        CandidateQueue(),
         results,
         shutdown,
+        op_watch=watch,
     )
 
-    assert candidate.exists()
-    assert results.items == [("progress", 0, 0), ("done", 0, 0)]
+    assert hot.exists() and not cold.exists()
+    assert results.items == [("progress", 1, 5), ("done", 1, 5)]
+    assert watch.path() == str(cold) and watch.progress() == 1
 
 
 # -- extract_block_hash: connector file names carry the full block hash --
@@ -687,3 +694,74 @@ def test_delete_file_batch_publishes_after_config_becomes_readable(tmp_path, mon
         second, False, logger, "P1", 0, 0, None, queue, event_publisher=publisher, cache_path=str(cache_path)
     )
     assert publisher.calls == [("late-model", [0x1234567890ABCDEF])]
+
+
+# -- stall watch tests --
+
+
+def _cold_file(path: Path) -> str:
+    path.write_bytes(b"x")
+    os.utime(path, (1, 1))
+    return str(path)
+
+
+def test_delete_batch_records_each_call_on_op_watch(tmp_path):
+    from utils.stall import OpWatch
+
+    watch = OpWatch()
+    paths = [_cold_file(tmp_path / "a.bin"), _cold_file(tmp_path / "b.bin")]
+
+    deleted, _, _ = _deleter.delete_batch(paths, False, logging.getLogger("test"), op_watch=watch)
+
+    assert deleted == 2
+    assert watch.progress() == 2
+    assert watch.stalled_for(1e12) == 0
+
+
+def test_only_deleted_files_count_as_progress(tmp_path, monkeypatch):
+    from utils.stall import OpWatch
+
+    def failing_unlink(path):
+        raise OSError("I/O error")
+
+    path = _cold_file(tmp_path / "a.bin")
+    watch = OpWatch()
+    with monkeypatch.context() as patch:
+        patch.setattr(_deleter.os, "unlink", failing_unlink)
+        _deleter.delete_batch([path], False, logging.getLogger("test"), op_watch=watch)
+    assert watch.progress() == 0
+
+    # A dry run deletes nothing, so there a file it would delete counts.
+    _deleter.delete_batch([path], True, logging.getLogger("test"), op_watch=watch)
+    assert watch.progress() == 1
+
+
+def test_op_watch_shows_the_path_of_a_blocked_unlink(tmp_path, monkeypatch):
+    from utils.stall import OpWatch
+
+    watch = OpWatch()
+    path = _cold_file(tmp_path / "stuck.bin")
+    entered, release = threading.Event(), threading.Event()
+    real_unlink = os.unlink
+
+    def blocking_unlink(p):
+        entered.set()
+        release.wait(10)
+        real_unlink(p)
+
+    monkeypatch.setattr(_deleter.os, "unlink", blocking_unlink)
+    worker = threading.Thread(
+        target=_deleter.delete_batch,
+        args=([path], False, logging.getLogger("test")),
+        kwargs={"op_watch": watch},
+    )
+    worker.start()
+    try:
+        assert entered.wait(10)
+        assert watch.path() == path
+        assert watch.stalled_for(1e12) > 0
+    finally:
+        release.set()
+        worker.join(10)
+    assert watch.stalled_for(1e12) == 0
+    assert not os.path.exists(path)
