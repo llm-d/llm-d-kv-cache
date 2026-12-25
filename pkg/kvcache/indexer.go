@@ -155,10 +155,7 @@ func (k *Indexer) ComputeBlockKeys(ctx context.Context, renderReq *types.RenderC
 
 	// 2. Truncate prompt (if set in the request)
 	if renderReq != nil && renderReq.TruncatePromptTokens != nil {
-		limit := *renderReq.TruncatePromptTokens
-		if limit > 0 && len(tokens) > limit {
-			tokens = tokens[len(tokens)-limit:]
-		}
+		tokens, features = truncatePrompt(tokens, features, *renderReq.TruncatePromptTokens)
 	}
 
 	// 3. Compute per-block extra features from multimodal metadata (if present).
@@ -211,10 +208,7 @@ func (k *Indexer) GetPodScores(ctx context.Context, renderReq *types.RenderChatR
 
 	// 2. Truncate prompt (if set in the request)
 	if renderReq != nil && renderReq.TruncatePromptTokens != nil {
-		limit := *renderReq.TruncatePromptTokens
-		if limit > 0 && len(tokens) > limit {
-			tokens = tokens[len(tokens)-limit:]
-		}
+		tokens, features = truncatePrompt(tokens, features, *renderReq.TruncatePromptTokens)
 	}
 
 	// 3. Compute per-block extra features from multimodal metadata (if present).
@@ -300,6 +294,50 @@ func (k *Indexer) ScoreTokens(
 	}
 
 	return podScores, nil
+}
+
+// truncatePrompt keeps the last limit tokens, matching vLLM's
+// truncate_prompt_tokens, and moves the multimodal placeholder ranges into the
+// truncated token space. The tokenizer reports placeholder offsets against the
+// full prompt, so without the shift every multimodal item would taint the wrong
+// blocks (or none) and the block keys would not match the ones the engine
+// computes for the truncated prompt. Items that do not fully survive the cut are
+// dropped; vLLM rejects such requests, so there is nothing to match there.
+// A non-positive limit, or one that covers the whole prompt, is a no-op.
+func truncatePrompt(tokens []uint32, features *tokenization.MultiModalFeatures, limit int,
+) ([]uint32, *tokenization.MultiModalFeatures) {
+	if limit <= 0 || len(tokens) <= limit {
+		return tokens, features
+	}
+
+	start := len(tokens) - limit
+	tokens = tokens[start:]
+	if features == nil {
+		return tokens, nil
+	}
+
+	shifted := &tokenization.MultiModalFeatures{
+		MMHashes:       make(map[string][]string, len(features.MMHashes)),
+		MMPlaceholders: make(map[string][]kvblock.PlaceholderRange, len(features.MMPlaceholders)),
+	}
+	for modality, ranges := range features.MMPlaceholders {
+		// Hashes and ranges are paired by position (see
+		// kvblock.ComputeBlockExtraFeatures), so filter them together.
+		hashes := features.MMHashes[modality]
+		for i, r := range ranges {
+			if i >= len(hashes) {
+				break
+			}
+			if r.Offset < start {
+				continue // cut by the truncation
+			}
+			shifted.MMHashes[modality] = append(shifted.MMHashes[modality], hashes[i])
+			shifted.MMPlaceholders[modality] = append(shifted.MMPlaceholders[modality],
+				kvblock.PlaceholderRange{Offset: r.Offset - start, Length: r.Length})
+		}
+	}
+
+	return tokens, shifted
 }
 
 // podsPerKeyPrintHelper formats a map of keys to pod entries for printing.
