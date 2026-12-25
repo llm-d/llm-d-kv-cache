@@ -56,8 +56,10 @@ delete_file_batch = _deleter.delete_file_batch
 @pytest.fixture(autouse=True)
 def _clear_model_name_cache():
     _deleter._model_name_cache.clear()
+    _deleter._model_name_misses.clear()
     yield
     _deleter._model_name_cache.clear()
+    _deleter._model_name_misses.clear()
 
 
 def _write_config(cache_path: Path, base_dir_name: str, model_name: str) -> None:
@@ -152,6 +154,55 @@ def test_extract_model_name_caches_result(tmp_path):
     # Delete config.json — second call should still work from cache
     (cache_path / "cached-model_abcdef012345" / "config.json").unlink()
     assert extract_model_name(file_b, str(cache_path)) == "cached-model"
+
+
+def _expire_model_name_misses(monkeypatch):
+    real_monotonic = _deleter.time.monotonic
+    monkeypatch.setattr(
+        _deleter.time,
+        "monotonic",
+        lambda: real_monotonic() + _deleter.MODEL_NAME_RETRY_SECONDS + 1,
+    )
+
+
+def test_extract_model_name_retries_after_missing_config(tmp_path, monkeypatch):
+    cache_path = tmp_path / "models"
+    file_path = str(cache_path / "late-model_abcdef012345_r0/abc/de_g0/abcdef0123456789.bin")
+
+    assert extract_model_name(file_path, str(cache_path)) is None
+
+    _write_config(cache_path, "late-model_abcdef012345", "late-model")
+    # Within the retry window the miss is not re-read.
+    assert extract_model_name(file_path, str(cache_path)) is None
+
+    _expire_model_name_misses(monkeypatch)
+    assert extract_model_name(file_path, str(cache_path)) == "late-model"
+
+
+def test_extract_model_name_retries_after_partial_config(tmp_path, monkeypatch):
+    cache_path = tmp_path / "models"
+    base_dir = cache_path / "partial-model_abcdef012345"
+    base_dir.mkdir(parents=True)
+    (base_dir / "config.json").write_text('{"model_na')
+    file_path = str(cache_path / "partial-model_abcdef012345_r0/abc/de_g0/abcdef0123456789.bin")
+
+    assert extract_model_name(file_path, str(cache_path)) is None
+
+    _write_config(cache_path, "partial-model_abcdef012345", "partial-model")
+    _expire_model_name_misses(monkeypatch)
+    assert extract_model_name(file_path, str(cache_path)) == "partial-model"
+    assert str(base_dir) not in _deleter._model_name_misses
+
+
+def test_extract_model_name_rejects_non_string_model_name(tmp_path):
+    cache_path = tmp_path / "models"
+    base_dir = cache_path / "odd-model_abcdef012345"
+    base_dir.mkdir(parents=True)
+    (base_dir / "config.json").write_text("[1, 2, 3]")
+    file_path = str(cache_path / "odd-model_abcdef012345_r0/abc/de_g0/abcdef0123456789.bin")
+
+    assert extract_model_name(file_path, str(cache_path)) is None
+    assert str(base_dir) not in _deleter._model_name_cache
 
 
 # -- delete_file_batch event publishing integration --
@@ -391,6 +442,46 @@ def test_mixed_batch_only_reports_cold_files_to_events_and_folder_cleaner(tmp_pa
     assert "Skipped 1 recently accessed candidates in deletion batch" in caplog.text
 
 
+def test_partial_delete_failure_reports_the_files_it_removed(tmp_path, monkeypatch):
+    now = 2_000_000_000.0
+    monkeypatch.setattr(_deleter.time, "time", lambda: now)
+    cache = tmp_path / "models"
+    _write_config(cache, "model_aaaaaaaaaaaa", "model")
+    directory = cache / "model_aaaaaaaaaaaa_r0" / "abc" / "de_g0"
+    directory.mkdir(parents=True)
+    removable = directory / "0000000000000001.bin"
+    removable.write_bytes(b"cache")
+    # os.unlink cannot remove a directory, so one path of the batch fails
+    # while the other is removed.
+    stuck = directory / "0000000000000002.bin"
+    stuck.mkdir()
+    for path in (removable, stuck):
+        os.utime(path, (now - 7200, now - 7200))
+    publisher, results = RecordingPublisher(), FakeQueue()
+    folders = types.SimpleNamespace(items=[])
+    folders.put_nowait = folders.items.append
+
+    deleted, freed, _ = delete_file_batch(
+        [str(removable), str(stuck)],
+        False,
+        logging.getLogger("test"),
+        "P1",
+        0,
+        0,
+        None,
+        results,
+        folder_queue=folders,
+        event_publisher=publisher,
+        cache_path=str(cache),
+    )
+
+    assert not removable.exists() and stuck.exists()
+    assert (deleted, freed) == (1, 5)
+    assert publisher.calls == [("model", [1])]
+    assert folders.items == [str(directory)]
+    assert results.items == [("progress", 1, 5)]
+
+
 @pytest.mark.parametrize("flush", ["full", "partial", "shutdown"])
 def test_deleter_process_passes_threshold_and_watch_on_every_flush(tmp_path, monkeypatch, flush):
     from utils.stall import OpWatch
@@ -578,6 +669,31 @@ def test_delete_batch_reports_only_files_actually_deleted(tmp_path, monkeypatch)
     assert (deleted, freed) == (2, 10)
     assert sorted(os.path.basename(p) for p in paths) == ["a.bin", "c.bin"]
     assert os.path.exists(files[1])
+
+
+def test_delete_file_batch_publishes_after_config_becomes_readable(tmp_path, monkeypatch):
+    cache_path = tmp_path / "models"
+    first = [str(cache_path / "late-model_abcdef012345_r0/abc/de_g0/abcdef0123456789.bin")]
+    second = [str(cache_path / "late-model_abcdef012345_r0/123/45_g0/1234567890abcdef.bin")]
+
+    publisher = RecordingPublisher()
+    logger = logging.getLogger("test_deleter")
+    queue = FakeQueue()
+    monkeypatch.setattr(_deleter, "delete_batch", lambda paths, dry, log, **kwargs: (len(paths), 1024, list(paths)))
+
+    # config.json is not readable yet: no event can be attributed to a model.
+    delete_file_batch(
+        first, False, logger, "P1", 0, 0, None, queue, event_publisher=publisher, cache_path=str(cache_path)
+    )
+    assert publisher.calls == []
+
+    _write_config(cache_path, "late-model_abcdef012345", "late-model")
+    _expire_model_name_misses(monkeypatch)
+
+    delete_file_batch(
+        second, False, logger, "P1", 0, 0, None, queue, event_publisher=publisher, cache_path=str(cache_path)
+    )
+    assert publisher.calls == [("late-model", [0x1234567890ABCDEF])]
 
 
 # -- stall watch tests --
