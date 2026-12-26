@@ -39,9 +39,16 @@ def next_rescan_delay(previous_delay: float, queued_this_sweep: int, deleting: b
     return min(previous_delay * 2, cap)
 
 
-def wait_before_rescan(delay: float, deletion_event, shutdown_event) -> None:
-    """Sleep up to `delay`, waking early on shutdown or when deletion turns on."""
-    was_deleting = deletion_event.is_set()
+def wait_before_rescan(delay: float, deletion_event, shutdown_event, was_deleting: bool | None = None) -> None:
+    """Sleep up to `delay`, waking early on shutdown or when deletion turns on.
+
+    `was_deleting` is the deletion state the caller saw when it chose `delay`.
+    Passing it catches deletion turning on between that check and this wait,
+    which would otherwise go unnoticed and leave the crawler sleeping for the
+    whole idle backoff (up to RESCAN_DELAY_MAX_SECONDS).
+    """
+    if was_deleting is None:
+        was_deleting = deletion_event.is_set()
     deadline = time.monotonic() + delay
     while not shutdown_event.is_set():
         remaining = deadline - time.monotonic()
@@ -460,7 +467,7 @@ def crawler_process(
             deleting = deletion_event.is_set()
             queued = files_queued - queued_before_sweep if deleting else 0
             rescan_delay = next_rescan_delay(rescan_delay, queued, deleting)
-            wait_before_rescan(rescan_delay, deletion_event, shutdown_event)
+            wait_before_rescan(rescan_delay, deletion_event, shutdown_event, deleting)
 
             report_stats()
 
