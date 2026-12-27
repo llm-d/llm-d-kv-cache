@@ -121,7 +121,8 @@ spec:
                     "spec_name": "KVPooldOffloadingSpec",
                     "canonical_layout": true,
                     "kvpoold_address": "ipc:///host-shm/kvpoold.sock"
-                  }}' \
+                  },
+                  "kv_load_failure_policy": "recompute"}' \
                 "$@"
             # $0 for the script above.
             - ""

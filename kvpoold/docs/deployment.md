@@ -186,7 +186,6 @@ vllm serve <model> --kv-transfer-config '{
 | `kvpoold_address` | required | The server's `--address`. |
 | `attach_timeout_ms` | 300000 | How long each process waits for the server to connect, and again for its attach answer. The server binds its socket once it has pre-faulted the pool, so an engine that starts with it waits out the pre-fault. |
 | `call_timeout_ms` | 1000 | How long the engine's request connection waits for one reply. Without an answer in time, the engine serves without the pool. |
-
-Set vLLM's `kv_load_failure_policy` to `recompute`, as above: a load that the engine committed to before it detached from the server fails, and `recompute` computes its tokens instead of ending the request with an error.
+| `kv_load_failure_policy` | `fail` (vLLM's); set `recompute` | A load that the engine committed to before it detached from the server fails, since the server may have released the chunks. `recompute` computes the request's tokens instead of ending the request with an error. |
 
 Every engine on the node runs the same model, config and layout, with the same `--prefix-caching-hash-algo` and `PYTHONHASHSEED`. Nothing checks it; see the README's Limits.
