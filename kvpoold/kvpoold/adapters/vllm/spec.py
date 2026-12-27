@@ -175,8 +175,10 @@ class KVPooldWorker(OffloadingWorker):
     of a ``DetachedLoadSpec`` instead of copying it.
 
     vLLM asserts that every submission is accepted, so such a load is accepted and
-    reported failed by the next ``get_finished()``. vLLM then applies its
-    ``kv_load_failure_policy`` to the request.
+    reported failed by the next ``get_finished()``. For an async load, vLLM then
+    applies its ``kv_load_failure_policy`` to the request. A sync load (one within
+    ``sync_load_budget_bytes``) cannot fail: vLLM's worker raises, and the engine
+    stops.
     """
 
     def __init__(self, inner: CPUOffloadingWorker) -> None:

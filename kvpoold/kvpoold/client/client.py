@@ -374,13 +374,20 @@ class KVPooldClient:
         accepted but deferred. Releases what each commit loaded in this step did not
         load, and forgets the commits the server refused.
 
-        A commit of a request that is not live is released: vLLM will not load it,
-        and until it is released no engine on the node can evict its chunks. The
-        stores are kept: a reply the engine has not offered again yet still names
-        chunks it may copy into."""
+        A commit of a request that is not live is released once its reply has
+        arrived. vLLM will not load it, and its pins stop every engine on the node
+        from evicting its chunks.
+
+        A commit whose reply has not arrived is kept. Until the reply arrives, its
+        keys answer "hit_pending", so vLLM skips the request and it is not live.
+        Dropping the commit then would make vLLM commit again in every step.
+
+        Stores are kept. A store's reserved chunks wait for vLLM to offer the same
+        keys again in a later step, and only then does vLLM copy into them."""
         live = set(live_req_ids)
         for req_id, commit in list(self._commits.items()):
-            if commit.loaded or commit.refused or req_id not in live:
+            waiting = commit.submission.reply is None
+            if commit.loaded or commit.refused or (req_id not in live and not waiting):
                 self._drop_commit(req_id)
 
     # --- Stores -----------------------------------------------------------------
