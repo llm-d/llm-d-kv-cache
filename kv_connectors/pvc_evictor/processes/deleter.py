@@ -6,7 +6,9 @@ import logging
 import multiprocessing
 import os
 import re
+import threading
 import time
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,18 @@ _model_name_cache: dict[str, str] = {}
 # transient read error does not stop BlockRemoved events for that model.
 _model_name_misses: dict[str, float] = {}
 MODEL_NAME_RETRY_SECONDS = 30.0
+# config.json is read in a thread, because a read on an unhealthy PVC can block for good. The deleter waits
+# this long for it and then goes on without the name.
+MODEL_NAME_READ_TIMEOUT_SECONDS = 5.0
+_model_name_reads: dict[str, threading.Thread] = {}
+
+# Deleted blocks whose BlockRemoved event waits for the model name, by base dir. The dicts keep each path once,
+# in order.
+_unsent_removals: dict[str, dict[str, None]] = {}
+MAX_UNSENT_REMOVALS = 100_000  # per base dir, about 22 MB; beyond that the oldest are dropped
+UNSENT_REMOVALS_BATCH = 1000  # sent per pass of the deleter loop, which also checks that each file is still gone
+UNSENT_REMOVALS_LOG_SECONDS = 60.0
+_unsent_logged_at: dict[str, float] = {}
 
 # Hash stem of a FileMapper file name: whole hex bytes, at least 8 (16 chars).
 _BLOCK_HASH_STEM_RE = re.compile(r"(?:[0-9a-fA-F]{2}){8,}")
@@ -48,13 +62,11 @@ def extract_block_hash(file_path: str) -> int | None:
     return int(hex_str, 16)
 
 
-def extract_model_name(file_path: str, cache_path: str) -> str | None:
-    """Extract the model name from the directory structure.
+def _base_dir(file_path: str, cache_path: str) -> str | None:
+    """The fingerprint dir that holds config.json for a file.
 
     The FileMapper layout is:
         <cache_path>/<safe_model_name>_<sha256[:12]>_r<rank>/hhh/hh_g<idx>/hash.bin
-
-    The original model name is read from config.json at:
         <cache_path>/<safe_model_name>_<sha256[:12]>/config.json
     """
     try:
@@ -65,26 +77,14 @@ def extract_model_name(file_path: str, cache_path: str) -> str | None:
     parts = relative.split(os.sep)
     if len(parts) < 2:
         return None
+    match = re.match(r"^(.+)_r\d+$", parts[0])
+    return os.path.join(cache_path, match.group(1)) if match else None
 
-    rank_dir = parts[0]
-    match = re.match(r"^(.+)_r\d+$", rank_dir)
-    if not match:
-        return None
 
-    base_dir_path = os.path.join(cache_path, match.group(1))
-
-    cached = _model_name_cache.get(base_dir_path)
-    if cached is not None:
-        return cached
-
-    now = time.monotonic()
-    missed_at = _model_name_misses.get(base_dir_path)
-    if missed_at is not None and now - missed_at < MODEL_NAME_RETRY_SECONDS:
-        return None
-
-    config_path = os.path.join(base_dir_path, "config.json")
+def _read_model_name(base_dir_path: str) -> None:
+    """Puts the original model name from config.json into the cache, or records the miss."""
     try:
-        with open(config_path) as f:
+        with open(os.path.join(base_dir_path, "config.json")) as f:
             config = json.load(f)
         model_name = config.get("model_name") if isinstance(config, dict) else None
     except (OSError, ValueError):
@@ -93,12 +93,95 @@ def extract_model_name(file_path: str, cache_path: str) -> str | None:
     if not isinstance(model_name, str) or not model_name:
         # Only successful reads are cached for the process lifetime. A missing,
         # partially written or unreadable config.json is retried later.
-        _model_name_misses[base_dir_path] = now
-        return None
-
+        _model_name_misses[base_dir_path] = time.monotonic()
+        return
     _model_name_misses.pop(base_dir_path, None)
     _model_name_cache[base_dir_path] = model_name
-    return model_name
+
+
+def _model_name(base_dir_path: str) -> str | None:
+    """The model name of a base dir, or None while config.json gives none."""
+    cached = _model_name_cache.get(base_dir_path)
+    if cached is not None:
+        return cached
+
+    missed_at = _model_name_misses.get(base_dir_path)
+    if missed_at is not None and time.monotonic() - missed_at < MODEL_NAME_RETRY_SECONDS:
+        return None
+
+    read = _model_name_reads.get(base_dir_path)
+    if read is None or not read.is_alive():
+        read = threading.Thread(target=_read_model_name, args=(base_dir_path,), daemon=True)
+        _model_name_reads[base_dir_path] = read
+        read.start()
+        read.join(MODEL_NAME_READ_TIMEOUT_SECONDS)
+    return _model_name_cache.get(base_dir_path)
+
+
+def extract_model_name(file_path: str, cache_path: str) -> str | None:
+    """The original model name of a cached file, from the config.json of its base dir."""
+    base_dir_path = _base_dir(file_path, cache_path)
+    return _model_name(base_dir_path) if base_dir_path is not None else None
+
+
+def _publish_removed(publisher: Any, model: str, paths: list[str], logger: logging.Logger) -> None:
+    hashes = [h for h in map(extract_block_hash, paths) if h is not None]
+    try:
+        publisher.publish_blocks_removed(hashes, model_name=model)
+    except Exception:
+        logger.warning("Failed to publish deletion events", exc_info=True)
+
+
+def publish_removed_blocks(paths: list[str], cache_path: str, publisher: Any, logger: logging.Logger) -> None:
+    """Publishes a BlockRemoved event for each deleted block, or keeps it until the model name is known."""
+    by_model: dict[str, list[str]] = {}
+    for path in paths:
+        if extract_block_hash(path) is None:
+            continue
+        model = extract_model_name(path, cache_path)
+        if model is not None:
+            by_model.setdefault(model, []).append(path)
+            continue
+        base_dir_path = _base_dir(path, cache_path)
+        if base_dir_path is None:
+            continue
+        unsent = _unsent_removals.setdefault(base_dir_path, {})
+        unsent[path] = None
+        if len(unsent) > MAX_UNSENT_REMOVALS:
+            del unsent[next(iter(unsent))]
+    for model, model_paths in by_model.items():
+        _publish_removed(publisher, model, model_paths, logger)
+
+    now = time.monotonic()
+    for base_dir_path, unsent in _unsent_removals.items():
+        if now - _unsent_logged_at.get(base_dir_path, -UNSENT_REMOVALS_LOG_SECONDS) >= UNSENT_REMOVALS_LOG_SECONDS:
+            _unsent_logged_at[base_dir_path] = now
+            logger.warning(
+                "%d BlockRemoved events wait for the model name in %s/config.json (%d are kept at most)",
+                len(unsent),
+                base_dir_path,
+                MAX_UNSENT_REMOVALS,
+            )
+
+
+def send_unsent_removals(publisher: Any, logger: logging.Logger, op_watch: OpWatch | None = None) -> None:
+    """Publishes kept BlockRemoved events of base dirs whose model name is known by now."""
+    for base_dir_path in list(_unsent_removals):
+        model = _model_name(base_dir_path)
+        if model is None:
+            continue
+        unsent = _unsent_removals[base_dir_path]
+        batch = list(islice(unsent, UNSENT_REMOVALS_BATCH))
+        for path in batch:
+            del unsent[path]
+        if not unsent:
+            del _unsent_removals[base_dir_path]
+            _unsent_logged_at.pop(base_dir_path, None)
+        # A block may have been stored again since. Its removal must not follow the new BlockStored event.
+        gone = [path for path in batch if not watched(op_watch, path, os.path.exists)]
+        if gone:
+            _publish_removed(publisher, model, gone, logger)
+        logger.info("Sent %d late BlockRemoved events for %s, %d are left", len(gone), model, len(unsent))
 
 
 def delete_batch(
@@ -211,29 +294,7 @@ def delete_file_batch(
     )
 
     if deleted_paths and event_publisher is not None and cache_path is not None:
-        model_hashes = {}
-        unknown_model = 0
-        for p in deleted_paths:
-            h = extract_block_hash(p)
-            if h is None:
-                continue
-            model = extract_model_name(p, str(cache_path))
-            if model is None:
-                unknown_model += 1
-                continue
-            model_hashes.setdefault(model, []).append(h)
-
-        if unknown_model:
-            logger.warning(
-                "Skipped BlockRemoved events for %d deleted blocks: model name not found in config.json",
-                unknown_model,
-            )
-
-        for model, hashes in model_hashes.items():
-            try:
-                event_publisher.publish_blocks_removed(hashes, model_name=model)
-            except Exception:
-                logger.warning("Failed to publish deletion events", exc_info=True)
+        publish_removed_blocks(deleted_paths, str(cache_path), event_publisher, logger)
 
     total_files_deleted += deleted
     total_bytes_freed += freed
@@ -305,6 +366,8 @@ def deleter_process(
 
     try:
         while not shutdown_event.is_set():
+            if event_publisher is not None:
+                send_unsent_removals(event_publisher, logger, op_watch)
             # Only process when deletion is ON
             if deletion_event.is_set():
                 try:
