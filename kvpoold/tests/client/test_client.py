@@ -31,6 +31,7 @@ from kvpoold.api.v1 import (
     Committed,
     CompletedTransfer,
     CompleteTransfers,
+    Draining,
     FromServer,
     Leave,
     Lookup,
@@ -926,6 +927,16 @@ def test_the_call_index_follows_every_commit_and_store(server, scheduler):
     assert scheduler._requests_by_call == {}
 
 
+def test_a_draining_reply_detaches_the_client(server, scheduler):
+    """The server is going away, so the engine serves without the pool instead of
+    waiting out a call timeout on each call."""
+    server.handler = lambda m: Draining(call_id=m.call_id) if isinstance(m, CommitHits) else serve_everything(m)
+    assert scheduler.commit_hits("r1", [KEY_A])
+    roundtrip(scheduler)  # the draining reply arrives while this one waits
+    assert not scheduler.commit_hits("r2", [KEY_A])
+    assert not scheduler.attached
+
+
 def test_a_probe_is_discarded(server, scheduler):
     """A probe only tells the server the connection is there; the client ignores it."""
     server.start(Probe())
@@ -1034,3 +1045,42 @@ def test_a_probe_during_a_store_that_waits_for_its_reply_is_discarded(server, sc
     plan = scheduler.prepare_store("req-1", [KEY_A], [0], [0], "on_handoff", deferrable=False)
     assert plan is not None and plan.keys_to_store == [KEY_A]
     assert scheduler.attached
+
+
+# --- A lost connection ------------------------------------------------------------
+
+
+def test_a_client_waiting_for_a_reply_detaches_once_the_server_is_gone(server, make_client):
+    """Fail fast: vLLM retries a request waiting on a reply every step, and the
+    first call after the connection drops detaches the client. It does not wait
+    out the submit timeout."""
+    client = make_client(submit_timeout_ms=60_000)
+    assert client.attach(rank=None) == REGION
+    server.handler = lambda message: None  # the lookup's reply never comes
+    assert client.lookup("req-1", KEY_A) == "retry"
+    server.close()
+    deadline = time.monotonic() + 2
+    while client.attached and time.monotonic() < deadline:
+        client.lookup("req-1", KEY_A)
+        time.sleep(0.01)
+    assert not client.attached
+    assert client.lookup("req-1", KEY_A) == "miss"
+
+
+def test_a_store_that_waits_for_its_reply_returns_once_the_server_is_gone(server, make_client):
+    """A blocking call stops waiting as soon as the connection drops, rather than
+    at its timeout."""
+    client = make_client(call_timeout_ms=30_000)
+    assert client.attach(rank=None) == REGION
+
+    def close_instead_of_answering(message: Request) -> FromServer | None:
+        if isinstance(message, PrepareStore):
+            threading.Thread(target=server.close).start()
+            return None
+        return serve_everything(message)
+
+    server.handler = close_instead_of_answering
+    start = time.monotonic()
+    assert client.prepare_store("req-1", [KEY_A], [0], [0], "on_handoff", deferrable=False) is None
+    assert time.monotonic() - start < 5
+    assert not client.attached

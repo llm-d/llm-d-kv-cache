@@ -29,6 +29,7 @@ must be restarted. The server's ``serve`` loops until it is told to stop, and
 ``close`` closes the sockets; the region's files stay.
 """
 
+import json
 import logging
 import threading
 import time
@@ -47,6 +48,7 @@ from kvpoold.api.v1 import (
     CommitHits,
     Committed,
     CompleteTransfers,
+    Draining,
     FromServer,
     Leave,
     Lookup,
@@ -76,6 +78,8 @@ logger = logging.getLogger(__name__)
 PROBES_MISSED_LIMIT = 3
 """How many probes in a row a scheduler may miss before the server treats it as
 gone. Times the sweep interval, this is longer than a reconnect takes."""
+DRAIN_FLUSH_MS = 1000
+"""How long ``close()`` after a drain waits for the ``Draining`` replies to go out."""
 
 
 class KVPooldServer:
@@ -84,6 +88,16 @@ class KVPooldServer:
         self._clock = clock
         self._sweep_interval = min(1.0, config.lease_seconds / 4)
         self._next_sweep = float("-inf")
+        self._draining = False
+        """Whether ``serve`` has stopped serving new work."""
+        self._dump_requested = False
+        """Set by ``request_dump``; the serve loop logs ``debug_state`` and clears it."""
+        self.attaches = 0
+        """Attaches accepted since start, schedulers and workers, first and repeated."""
+        self.reclaims_sent = 0
+        """``Reclaim`` messages sent since start."""
+        self.departures = 0
+        """Schedulers found gone by the probes since start."""
         # The records first: a cache policy that cannot start costs no pre-fault.
         self.pool = Pool(
             config.num_chunks,
@@ -122,11 +136,87 @@ class KVPooldServer:
     # --- Loop ---------------------------------------------------------------
 
     def serve(self, stop: threading.Event, poll_ms: int = 100) -> None:
-        """Serve until ``stop`` is set."""
+        """Serve until ``stop`` is set, then drain."""
         logger.info("pool server serving")
         while not stop.is_set():
             self.poll(poll_ms)
             self.sweep_if_due()
+            if self._dump_requested:
+                self._dump_requested = False
+                logger.info("kvpoold-debug %s", json.dumps(self.debug_state(), sort_keys=True))
+        self.drain()
+
+    def request_dump(self) -> None:
+        """Ask the serve loop to log ``debug_state`` once, between messages. Safe to
+        call from a signal handler."""
+        self._dump_requested = True
+
+    def debug_state(self) -> dict:
+        """What the server holds, for debugging: the pool's chunks, each engine's
+        records with the seconds left on their deadlines, and counters since start."""
+        now = self._clock()
+
+        def left(at: float | None) -> float | None:
+            return None if at is None else round(at - now, 3)
+
+        def client_state(client: ClientContext) -> dict:
+            return {
+                "session_id": client.session_id,
+                "connected": client.client_id in self._client_id_by_identity.values(),
+                "probes_missed": client.probes_missed,
+                "requests": len(client.requests),
+                "commits": {
+                    str(call_id): {
+                        "keys": len(c.keys),
+                        "lease_left": left(c.lease_ends_at),
+                        "reclaimed": c.expires_at is not None,
+                        "expires_in": left(c.expires_at),
+                    }
+                    for call_id, c in client.commits.items()
+                },
+                "loads": {
+                    str(call_id): {"keys": len(load.keys), "expires_in": left(load.expires_at)}
+                    for call_id, load in client.loads.items()
+                },
+                "stores": {
+                    str(call_id): {
+                        "keys": len(st.keys),
+                        "lease_left": left(st.lease_ends_at),
+                        "reclaimed": st.expires_at is not None,
+                        "expires_in": left(st.expires_at),
+                    }
+                    for call_id, st in client.stores.items()
+                },
+            }
+
+        manager = self.pool.manager
+        free = manager._get_num_free_chunks()
+        return {
+            "pool": {
+                "chunks": self.region.num_chunks,
+                "free": free,
+                "used": self.region.num_chunks - free,
+                "available": manager.get_num_available_chunks(),
+            },
+            "clients": {client_id: client_state(c) for client_id, c in self.clients.items()},
+            "departed": [dict(client_state(c), client_id=c.client_id) for c in self.pool.departed],
+            "counters": {
+                "attaches": self.attaches,
+                "reclaims_sent": self.reclaims_sent,
+                "departures": self.departures,
+            },
+            "draining": self._draining,
+        }
+
+    def drain(self) -> None:
+        """Answer every message already queued, then serve nothing more. Notices are
+        applied, so the records end consistent, and requests are answered
+        ``Draining``, so no engine waits out a call timeout. A message sent after
+        the drain may still be in flight; the engine's own call timeout covers it."""
+        logger.info("pool server draining")
+        self._draining = True
+        while self.poll(0):
+            pass
 
     def sweep_if_due(self) -> None:
         """Run the pool's sweep if ``_sweep_interval`` has passed, send the
@@ -159,12 +249,14 @@ class KVPooldServer:
                 logger.warning("Scheduler of %s is gone; holding its records until they expire", client_id)
                 del self._client_id_by_identity[identity]
                 self.pool.disconnect_client(client_id, now)
+                self.departures += 1
 
     def _send_reclaim(self, client_id: str, call_id: int) -> None:
         """Send a ``Reclaim`` for one of the engine's calls."""
         for identity, served in self._client_id_by_identity.items():
             if served == client_id:
                 self._send_to(identity, Reclaim(call_id=call_id))
+                self.reclaims_sent += 1
                 return
         logger.warning("Could not reclaim %d from %s: it has no request connection", call_id, client_id)
 
@@ -193,8 +285,9 @@ class KVPooldServer:
         return handled
 
     def close(self) -> None:
-        """Close the sockets. The region's files stay."""
-        self._router.close(linger=0)
+        """Close the sockets. The region's files stay. After a drain, waits up to
+        ``DRAIN_FLUSH_MS`` for the ``Draining`` replies still queued to go out."""
+        self._router.close(linger=DRAIN_FLUSH_MS if self._draining else 0)
         self._zmq_ctx.destroy(linger=0)
 
     # --- Dispatch -----------------------------------------------------------
@@ -208,6 +301,10 @@ class KVPooldServer:
 
         if isinstance(message, Attach):
             self._send_to(identity, self._on_attach(identity, message))
+            return
+
+        if self._draining and isinstance(message, Request):
+            self._send_to(identity, Draining(call_id=message.call_id))
             return
 
         client = self._client(identity)
@@ -339,6 +436,7 @@ class KVPooldServer:
             self._forget_identity(msg.client_id)
             self._client_id_by_identity[identity] = msg.client_id
 
+        self.attaches += 1
         logger.info("Attached %s (rank %s)", msg.client_id, msg.rank)
         return AttachOk(call_id=msg.call_id, region=self.region)
 

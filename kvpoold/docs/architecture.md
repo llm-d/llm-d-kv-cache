@@ -23,7 +23,26 @@ An engine that stops cleanly sends `Leave`, which releases its pins, fails its w
 
 ## Engines without the pool
 
-An engine whose request connection is refused or unanswered at attach, or whose later request gets no answer or `UnknownClient`, is detached for good: every lookup misses, every commit is refused and every store is skipped, so the engine serves without the pool. It still sends `Leave` at shutdown, which releases what a request that timed out took on the server anyway, and a store that waited for a reply it never got releases its call before the detach, since the server may have reserved chunks for it. If it is detached between a commit and its load, the manager returns a `DetachedLoadSpec` instead of the chunk ids, since the server may have released the chunks since, and each worker's `KVPooldWorker` reports that load failed without copying. vLLM then applies its `kv_load_failure_policy` to the request, so set it to `recompute`: `recompute` computes the tokens, and its default `fail` ends the request with an error. A sync load, which vLLM runs within the step it schedules the request, cannot be failed, so a detach before one stops the engine with an error. A detach before the commit only makes the commit fail, and vLLM computes the tokens instead.
+An engine detaches from the pool for good when:
+
+- its attach is refused or gets no answer;
+- a later request gets no answer, or gets `UnknownClient`;
+- its connection to the server drops. That happens when the server closes its socket or exits, or when the heartbeat finds that the server hangs.
+
+A detached engine serves without the pool: every lookup misses, every commit is refused, and every store is skipped.
+
+The engine notices a dropped connection at its next call to the client, and it does not wait for a timeout. A request that waits on a reply from the server stays in vLLM's waiting queue, and vLLM checks each waiting request again in every step. So while any request waits, the client is called in every step, and it detaches within one step of the drop. A blocking call stops waiting as soon as the connection drops.
+
+Before it detaches, a store that got no reply releases its call, because the server may have reserved chunks for it. At shutdown, a detached engine still sends `Leave`, which releases anything a timed-out request took on the server.
+
+A detach can come between a commit and its load. The server may have released the chunks by then, so the manager returns a `DetachedLoadSpec` instead of the chunk ids, and each worker's `KVPooldWorker` reports the load as failed without copying. vLLM then applies its `kv_load_failure_policy`:
+
+- `recompute` computes the tokens again. Use this setting.
+- `fail`, the default, ends the request with an error.
+
+A sync load runs within the step that schedules the request, and cannot fail. A detach before a sync load stops the engine with an error.
+
+A detach before the commit only makes the commit fail, and vLLM computes the tokens instead.
 
 A GPU worker that the server refuses, or that cannot reach the server or map its region, never reports ready. `KVPooldOffloadingSpec` sets vLLM's `async_init`, under which the engine serves without offloading until every worker reports ready, so an engine with such a worker never looks up, loads or stores, even if its scheduler attached. Every other worker is ready once it is built, so an engine whose workers all mapped the region starts offloading after its first step.
 

@@ -31,11 +31,19 @@ class RunningTier:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self.server.serve, args=(self._stop, POLL_MS), daemon=True)
         self._thread.start()
+        self._closed = False
 
-    def stop(self) -> None:
-        """Stop serving and close the socket."""
-        if self._stop.is_set():
+    def stop_serving(self) -> None:
+        """Stop the serve thread, which drains before it returns, and leave the
+        socket open so a test can drain more."""
+        if not self._thread.is_alive():
             return
         self._stop.set()
         self._thread.join(timeout=10)
-        self.server.close()
+
+    def stop(self) -> None:
+        """Stop serving and close the socket."""
+        self.stop_serving()
+        if not self._closed:
+            self._closed = True
+            self.server.close()

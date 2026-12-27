@@ -255,12 +255,27 @@ ToServer = Request | Notice
 """Every message the pool server receives."""
 
 
+class Draining(_Call):
+    """The pool server is stopping. The request it answers is not served, and the
+    engine detaches: the shared pool is gone until it attaches again."""
+
+
 class Probe(_Message):
     """Sent by the server to each attached scheduler once per sweep, to learn whether
     its connection is still there. The engine discards it."""
 
 
 FromServer = (
-    AttachOk | Refused | LookupOk | Committed | NotCommitted | StoreSpec | NoSpace | UnknownClient | Reclaim | Probe
+    AttachOk
+    | Refused
+    | LookupOk
+    | Committed
+    | NotCommitted
+    | StoreSpec
+    | NoSpace
+    | UnknownClient
+    | Reclaim
+    | Probe
+    | Draining
 )
 """Every message an engine process receives."""

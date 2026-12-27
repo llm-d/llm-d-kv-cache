@@ -109,6 +109,8 @@ def main(argv: list[str] | None = None) -> None:
         signal.signal(sig, lambda *_: stop.set())
 
     server = KVPooldServer(config)
+    # SIGUSR1 logs the server's state as one "kvpoold-debug {...}" line.
+    signal.signal(signal.SIGUSR1, lambda *_: server.request_dump())
     try:
         server.serve(stop)
     finally:

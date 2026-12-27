@@ -14,17 +14,21 @@
 
 """Serving engines over ZMQ: lookups, loads, stores, leaving and malformed messages."""
 
+import time
+
 from kvpoold.api.v1 import (
     CommitHits,
     Committed,
     CompletedTransfer,
     CompleteTransfers,
+    Draining,
     Leave,
     Lookup,
     LookupOk,
     NotCommitted,
     PrepareLoad,
     PrepareStore,
+    Probe,
     Refused,
     Release,
     RequestFinished,
@@ -222,6 +226,41 @@ def test_a_message_that_does_not_decode_is_dropped(engine):
     scheduler = engine()
     scheduler.send_frames([b"", b"\xc1"])  # a byte msgpack does not use
     assert lookup(scheduler, "r1", 0) == "miss"
+
+
+def test_serve_drains_when_the_stop_arrives(tier, engine):
+    engine()
+    tier.stop_serving()
+    assert tier.server._draining
+
+
+def test_a_request_queued_when_the_server_drains_is_answered_draining(tier, engine):
+    """The server answers what engines already sent, so none of them waits out a call
+    timeout, and serves nothing new."""
+    scheduler = engine()
+    tier.stop_serving()
+    call_id = scheduler.next_call_id()
+    scheduler.send(Lookup(call_id=call_id, req_id="r1", key=key(0)))
+    time.sleep(0.1)  # let the request reach the server's socket
+    tier.server.drain()
+    reply = scheduler.receive()
+    while isinstance(reply, Probe):
+        reply = scheduler.receive()
+    assert reply == Draining(call_id=call_id)
+
+
+def test_a_notice_queued_when_the_server_drains_is_applied(tier, engine):
+    """A release already in flight when the stop came still frees its pins."""
+    scheduler = engine()
+    store(scheduler, "r1", [0])
+    committed = commit(scheduler, "r2", [0])
+    assert committed is not None
+    tier.stop_serving()
+    scheduler.send(Release(call_id=committed.call_id))
+    time.sleep(0.1)  # let the notice reach the server's socket
+    tier.server.drain()
+    assert tier.server.pool.clients["engine-a"].commits == {}
+    check(tier.server.pool)
 
 
 def test_a_message_with_a_malformed_envelope_is_dropped(engine):

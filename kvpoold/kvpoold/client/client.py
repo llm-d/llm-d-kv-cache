@@ -59,6 +59,7 @@ from kvpoold.api.v1 import (
     Committed,
     CompletedTransfer,
     CompleteTransfers,
+    Draining,
     FromServer,
     Leave,
     Lookup,
@@ -511,7 +512,7 @@ class KVPooldClient:
             self._release(call_id, reply)
             self._detach()
             return None
-        if isinstance(reply, UnknownClient):
+        if isinstance(reply, UnknownClient | Draining):
             self._detach()
             return None
         if isinstance(reply, StoreSpec):
@@ -596,7 +597,10 @@ class KVPooldClient:
         return submission
 
     def _ready(self) -> bool:
-        """Apply the replies that arrived, and return whether the client is attached."""
+        """Apply the replies that arrived, and return whether the client is attached.
+        A lost connection detaches it: the server is gone, and so are its records."""
+        if self._attached and self._session.lost():
+            self._detach()
         if self._attached:
             self._collect()
             self._answer_reclaims()
@@ -644,11 +648,11 @@ class KVPooldClient:
         self._session.notify(Release(call_id=call_id))
 
     def _collect(self) -> None:
-        """Put each reply that arrived on its submission. A missing reply, or
-        ``UnknownClient``, detaches the client."""
+        """Put each reply that arrived on its submission. A missing reply,
+        ``UnknownClient``, or ``Draining`` detaches the client."""
         for call_id, reply in self._session.take_replies().items():
             submission = self._submissions.pop(call_id, None)
-            if reply is None or isinstance(reply, UnknownClient):
+            if reply is None or isinstance(reply, UnknownClient | Draining):
                 self._detach()
                 return
             if submission is not None:
@@ -699,7 +703,8 @@ class KVPooldClient:
         self._loading.clear()
         if self._attached:
             logger.warning(
-                "Serving without the shared CPU pool: the pool server did not answer or does not know this engine"
+                "Serving without the shared CPU pool: the pool server did not answer, does not know this "
+                "engine, or is gone"
             )
         self._attached = False
 
