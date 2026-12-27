@@ -8,6 +8,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 enum class LogLevel { TRACE = 0, DEBUG = 1, INFO = 2, WARN = 3, ERROR = 4 };
 
@@ -37,6 +38,16 @@ class FSLogger {
     static std::mutex log_mutex;
     std::lock_guard<std::mutex> lock(log_mutex);
     std::cerr << oss.str() << std::endl;
+  }
+
+  template <typename Fn>
+  static bool eval_expr(Fn&& fn) {
+    if constexpr (std::is_void_v<decltype(fn())>) {
+      fn();
+      return true;
+    } else {
+      return static_cast<bool>(fn());
+    }
   }
 
  private:
@@ -109,63 +120,50 @@ inline bool get_env_flag(const char* name, bool default_val) {
 
 // Timing macro - measures execution time when STORAGE_CONNECTOR_DEBUG  is set
 // and not "0"
-#define TIME_EXPR(label, expr, ...)                                            \
-  ([&]() -> bool {                                                             \
-    if (FSLogger::level() > LogLevel::DEBUG) {                                 \
-      return ((expr), true);                                                   \
-    }                                                                          \
-    auto __t0 = std::chrono::high_resolution_clock::now();                     \
-    auto __ret = [&]() {                                                       \
-      if constexpr (std::is_void_v<decltype(expr)>) {                          \
-        (expr);                                                                \
-        return true;                                                           \
-      } else {                                                                 \
-        return (expr);                                                         \
-      }                                                                        \
-    }();                                                                       \
-    auto __t1 = std::chrono::high_resolution_clock::now();                     \
-    double __ms =                                                              \
-        std::chrono::duration<double, std::milli>(__t1 - __t0).count();        \
-    std::ostringstream __fs_time_oss;                                          \
-    __fs_time_oss << "[TIME] " << label << " took " << __ms << " ms";          \
-    __VA_OPT__(__fs_time_oss << " | "; [&]<typename... Args>(Args&&... args) { \
-      ((__fs_time_oss << args), ...);                                          \
-    }(__VA_ARGS__);)                                                           \
-    FS_LOG_TRACE(__fs_time_oss.str());                                         \
-    return __ret;                                                              \
+#define TIME_EXPR(label, expr, ...)                                     \
+  ([&]() -> bool {                                                      \
+    auto __fn = [&]() -> decltype(auto) { return (expr); };             \
+    if (FSLogger::level() > LogLevel::DEBUG) {                          \
+      return FSLogger::eval_expr(__fn);                                 \
+    }                                                                   \
+    auto __t0 = std::chrono::high_resolution_clock::now();              \
+    bool __ret = FSLogger::eval_expr(__fn);                             \
+    auto __t1 = std::chrono::high_resolution_clock::now();              \
+    double __ms =                                                       \
+        std::chrono::duration<double, std::milli>(__t1 - __t0).count(); \
+    std::ostringstream __fs_time_oss;                                   \
+    __fs_time_oss << "[TIME] " << label << " took " << __ms << " ms";   \
+    __VA_OPT__(__fs_time_oss << " | "; [&](auto&&... args) {            \
+      ((__fs_time_oss << args), ...);                                   \
+    }(__VA_ARGS__);)                                                    \
+    FS_LOG_TRACE(__fs_time_oss.str());                                  \
+    return __ret;                                                       \
   })()
 
 // Timing macro with throughput calculation - measures execution time and
 // calculates throughput in GB/s Usage: TIME_EXPR_THROUGHPUT(label, expr,
 // size_bytes, additional_info...)
-#define TIME_EXPR_THROUGHPUT(label, expr, size_bytes, ...)                 \
-  ([&]() -> bool {                                                         \
-    if (FSLogger::level() > LogLevel::DEBUG) {                             \
-      return ((expr), true);                                               \
-    }                                                                      \
-    auto __t0 = std::chrono::high_resolution_clock::now();                 \
-    auto __ret = [&]() {                                                   \
-      if constexpr (std::is_void_v<decltype(expr)>) {                      \
-        (expr);                                                            \
-        return true;                                                       \
-      } else {                                                             \
-        return (expr);                                                     \
-      }                                                                    \
-    }();                                                                   \
-    auto __t1 = std::chrono::high_resolution_clock::now();                 \
-    double __ms =                                                          \
-        std::chrono::duration<double, std::milli>(__t1 - __t0).count();    \
-    double __seconds = __ms / 1000.0;                                      \
-    double __gb =                                                          \
-        static_cast<double>(size_bytes) / (1024.0 * 1024.0 * 1024.0);      \
-    double __throughput_gbps = (__seconds > 0) ? (__gb / __seconds) : 0.0; \
-    std::ostringstream __oss;                                              \
-    __oss << "[TIME] " << label << " took " << __ms << " ms"               \
-          << " | size: " << __gb << " GB"                                  \
-          << " | throughput: " << __throughput_gbps << " GB/s";            \
-    __VA_OPT__(__oss << " | "; [&]<typename... Args>(Args&&... args) {     \
-      ((__oss << args), ...);                                              \
-    }(__VA_ARGS__);)                                                       \
-    FS_LOG_DEBUG(__oss.str());                                             \
-    return __ret;                                                          \
+#define TIME_EXPR_THROUGHPUT(label, expr, size_bytes, ...)                    \
+  ([&]() -> bool {                                                            \
+    auto __fn = [&]() -> decltype(auto) { return (expr); };                   \
+    if (FSLogger::level() > LogLevel::DEBUG) {                                \
+      return FSLogger::eval_expr(__fn);                                       \
+    }                                                                         \
+    auto __t0 = std::chrono::high_resolution_clock::now();                    \
+    bool __ret = FSLogger::eval_expr(__fn);                                   \
+    auto __t1 = std::chrono::high_resolution_clock::now();                    \
+    double __ms =                                                             \
+        std::chrono::duration<double, std::milli>(__t1 - __t0).count();       \
+    double __seconds = __ms / 1000.0;                                         \
+    double __gb =                                                             \
+        static_cast<double>(size_bytes) / (1024.0 * 1024.0 * 1024.0);         \
+    double __throughput_gbps = (__seconds > 0) ? (__gb / __seconds) : 0.0;    \
+    std::ostringstream __oss;                                                 \
+    __oss << "[TIME] " << label << " took " << __ms << " ms"                  \
+          << " | size: " << __gb << " GB"                                     \
+          << " | throughput: " << __throughput_gbps << " GB/s";               \
+    __VA_OPT__(__oss << " | ";                                                \
+               [&](auto&&... args) { ((__oss << args), ...); }(__VA_ARGS__);) \
+    FS_LOG_DEBUG(__oss.str());                                                \
+    return __ret;                                                             \
   })()
