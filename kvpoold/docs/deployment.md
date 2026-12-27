@@ -83,16 +83,16 @@ SIGTERM and SIGINT stop the server.
 `--kv-bytes-per-chunk` is the chunk size every engine on the node attaches with, vLLM's `kv_bytes_per_chunk` for the CPU tier. It follows from the engine's model, KV cache dtype, block size, `blocks_per_chunk` and parallel layout, so every engine on the node has the same one when they all run the same model and config. An engine that attaches with another size is refused and serves without the pool, and its log names both sizes:
 
 ```
-the pool server refused the attach: a chunk of 2097152 bytes; the pool's chunks are 1048576 bytes (kvpoold's --kv-bytes-per-chunk)
+the pool server refused the attach: a chunk of 9437184 bytes; the pool's chunks are 2359296 bytes (kvpoold's --kv-bytes-per-chunk)
 ```
 
-With vLLM's default `blocks_per_chunk` of 1 and block size of 16, a chunk is one GPU block's KV bytes for the whole model: `16 × 2 × layers × kv_heads × head_dim × dtype_bytes`, rounded up to the page size. The size does not depend on the TP degree. For example:
+With vLLM's default `blocks_per_chunk` of 1, a chunk is one GPU block's KV bytes for the whole model: `block_size × 2 × layers × kv_heads × head_dim × dtype_bytes`, rounded up to the page size. vLLM's default block size is 64 tokens. An attention backend can pick another one, and `--block-size` sets it explicitly. The size does not depend on the TP degree. For example:
 
-| Model (bf16 KV cache) | `--kv-bytes-per-chunk` |
+| Model (bf16 KV cache, block size 64) | `--kv-bytes-per-chunk` |
 |---|---|
-| Llama-3.1-8B (32 layers, 8 KV heads, head dim 128) | 2097152 |
-| Qwen3-8B (36, 8, 128) | 2359296 |
-| Llama-3.1-70B (80, 8, 128) | 5242880 |
+| Llama-3.1-8B (32 layers, 8 KV heads, head dim 128) | 8388608 |
+| Qwen3-8B (36, 8, 128) | 9437184 |
+| Llama-3.1-70B (80, 8, 128) | 20971520 |
 
 A larger `blocks_per_chunk` multiplies it, and an fp8 KV cache halves it. To check the size, start one engine against `kvpoold` and set `--kv-bytes-per-chunk` to the size its log names if it differs.
 
@@ -140,11 +140,12 @@ make dev-deploy DEV_IMAGE=quay.io/<you>/kvpoold        # apply deploy/ with that
 
 Uncommitted edits reach the server's image but not the engine, which installs from a pushed commit. To rebuild without a new commit, run `make dev-image` again and restart the DaemonSet's pods (`oc rollout restart daemonset/kvpoold`). In a fork, the `CI - Dev - kvpoold Image` workflow can build the image instead: run it on the branch from the Actions tab and set `DEV_IMAGE=ghcr.io/<you>/kvpoold DEV_TAG=sha-<short commit>`.
 
-**The engine's image** is a vLLM GPU image with the same vLLM and the `kvpoold` package installed, which is what registers `KVPooldOffloadingSpec`. No `vllm/vllm-openai` image is built from the pinned vLLM commit, so `engine-example.yaml` starts from the release image `vllm/vllm-openai:v0.35.0` and installs the pinned vLLM wheel over it with `--no-deps`: that works only on an image with the same torch, and the wheel's commit and that release both require torch 2.14.0. A release tag is used because nightly tags are pruned. The package is installed the same way:
+**The engine's image** is a vLLM GPU image with the same vLLM and the `kvpoold` package installed, which is what registers `KVPooldOffloadingSpec`. No `vllm/vllm-openai` image is built from the pinned vLLM commit, so `engine-example.yaml` starts from the release image `vllm/vllm-openai:v0.35.0` and installs the pinned vLLM wheel over it. The wheel's requirements are installed too, because they change between vLLM commits, but the image's torch stack is kept: a constraints file pins `torch`, `torchvision`, `torchaudio` and `triton` to the versions the image has. That works only on an image with the same torch, and the wheel's commit and that release both require torch 2.14.0. A release tag is used because nightly tags are pruned. The `kvpoold` package is installed with `--no-deps`, since the image already has what it needs:
 
 ```dockerfile
 FROM docker.io/vllm/vllm-openai:v0.35.0
-RUN pip install --no-deps "https://wheels.vllm.ai/<commit>/vllm-<version>-<tags>.whl"
+RUN pip freeze | grep -iE '^(torch|torchvision|torchaudio|triton)==' > /tmp/torch-stack.txt && \
+    pip install --constraint /tmp/torch-stack.txt "https://wheels.vllm.ai/<commit>/vllm-<version>-<tags>.whl"
 COPY kvpoold/ /src/kvpoold/
 RUN pip install --no-deps /src/kvpoold
 ```
