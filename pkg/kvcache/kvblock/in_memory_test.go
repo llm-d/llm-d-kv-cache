@@ -47,7 +47,7 @@ func TestInMemoryIndexConcurrentAdd(t *testing.T) {
 		engineKey  BlockHash = 1
 		requestKey BlockHash = 2
 	)
-	ctx := t.Context()
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	oldPods := []PodEntry{{PodIdentifier: "old", DeviceTier: "gpu"}}
 	newPods := []PodEntry{{PodIdentifier: "new", DeviceTier: "gpu"}}
 	evictEngine := func(index Index) error {
@@ -100,7 +100,7 @@ func TestInMemoryIndexConcurrentAdd(t *testing.T) {
 }
 
 func TestInMemoryIndexEvictKeepsMappingUntilAllRequestKeysAreEmpty(t *testing.T) {
-	ctx := t.Context()
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	index := createInMemoryIndexForTesting(t)
 	const engineKey BlockHash = 1
 	keys := []BlockHash{2, 3}
@@ -127,7 +127,7 @@ func TestInMemoryIndexEvictKeepsMappingUntilAllRequestKeysAreEmpty(t *testing.T)
 }
 
 func TestInMemoryIndexEvictPreservesPrefixRecency(t *testing.T) {
-	ctx := t.Context()
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 2, PodCacheSize: 2})
 	require.NoError(t, err)
 	pods := []PodEntry{{PodIdentifier: "old"}, {PodIdentifier: "new"}}
