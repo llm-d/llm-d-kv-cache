@@ -42,6 +42,105 @@ func TestInMemoryIndexBehavior(t *testing.T) {
 	testCommonIndexBehavior(t, createInMemoryIndexForTesting)
 }
 
+func TestInMemoryIndexConcurrentAdd(t *testing.T) {
+	const (
+		engineKey  BlockHash = 1
+		requestKey BlockHash = 2
+	)
+	ctx := t.Context()
+	oldPods := []PodEntry{{PodIdentifier: "old", DeviceTier: "gpu"}}
+	newPods := []PodEntry{{PodIdentifier: "new", DeviceTier: "gpu"}}
+	evictEngine := func(index Index) error {
+		return index.Evict(ctx, engineKey, EngineKey, oldPods)
+	}
+
+	for _, test := range []struct {
+		name   string
+		addKey BlockHash
+		remove func(Index) error
+	}{
+		{"EvictRequestKey", requestKey, func(index Index) error {
+			return index.Evict(ctx, requestKey, RequestKey, oldPods)
+		}},
+		{"EvictEngineKey", requestKey, evictEngine},
+		{"RemapEngineKey", requestKey + 1, evictEngine},
+		{"Clear", requestKey, func(index Index) error {
+			return index.Clear(ctx, oldPods[0].PodIdentifier)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for iteration := range 512 {
+				index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 2, PodCacheSize: 2})
+				require.NoError(t, err)
+				require.NoError(t, index.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, oldPods))
+
+				start := make(chan struct{})
+				done := make(chan error, 2)
+				go func() {
+					<-start
+					done <- index.Add(ctx, []BlockHash{engineKey}, []BlockHash{test.addKey}, newPods)
+				}()
+				go func() {
+					<-start
+					done <- test.remove(index)
+				}()
+				close(start)
+				require.NoError(t, <-done)
+				require.NoError(t, <-done)
+
+				pods, err := index.Lookup(ctx, []BlockHash{test.addKey}, nil)
+				require.NoError(t, err)
+				require.Equal(t, newPods, pods[test.addKey], "iteration %d", iteration)
+				resolved, err := index.GetRequestKey(ctx, engineKey)
+				require.NoError(t, err, "iteration %d", iteration)
+				require.Equal(t, test.addKey, resolved)
+			}
+		})
+	}
+}
+
+func TestInMemoryIndexEvictKeepsMappingUntilAllRequestKeysAreEmpty(t *testing.T) {
+	ctx := t.Context()
+	index := createInMemoryIndexForTesting(t)
+	const engineKey BlockHash = 1
+	keys := []BlockHash{2, 3}
+	podA := []PodEntry{{PodIdentifier: "pod-a"}}
+	podB := []PodEntry{{PodIdentifier: "pod-b"}}
+	require.NoError(t, index.Add(ctx, []BlockHash{engineKey, engineKey}, keys, podA))
+	require.NoError(t, index.Add(ctx, nil, keys[1:], podB))
+
+	require.NoError(t, index.Evict(ctx, engineKey, EngineKey, podA))
+	found, err := index.Lookup(ctx, keys[:1], nil)
+	require.NoError(t, err)
+	require.Empty(t, found[keys[0]])
+	found, err = index.Lookup(ctx, keys[1:], nil)
+	require.NoError(t, err)
+	require.Equal(t, podB, found[keys[1]])
+	resolved, err := index.GetRequestKey(ctx, engineKey)
+	require.NoError(t, err)
+	require.Equal(t, keys[1], resolved)
+
+	require.NoError(t, index.Evict(ctx, engineKey, EngineKey, podB))
+	resolved, err = index.GetRequestKey(ctx, engineKey)
+	require.ErrorContains(t, err, "engine key not found")
+	require.Equal(t, EmptyBlockHash, resolved)
+}
+
+func TestInMemoryIndexEvictPreservesPrefixRecency(t *testing.T) {
+	ctx := t.Context()
+	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 2, PodCacheSize: 2})
+	require.NoError(t, err)
+	pods := []PodEntry{{PodIdentifier: "old"}, {PodIdentifier: "new"}}
+	require.NoError(t, index.Add(ctx, []BlockHash{1}, []BlockHash{2, 3}, pods))
+	require.NoError(t, index.Evict(ctx, 1, EngineKey, pods[:1]))
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{4}, pods[1:]))
+
+	found, err := index.Lookup(ctx, []BlockHash{2, 3}, nil)
+	require.NoError(t, err)
+	require.Equal(t, pods[1:], found[2])
+	require.NotContains(t, found, BlockHash(3))
+}
+
 func TestInMemoryIndexSize(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 
