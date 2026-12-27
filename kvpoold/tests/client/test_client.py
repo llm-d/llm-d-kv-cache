@@ -487,6 +487,20 @@ def test_the_end_of_the_step_releases_a_commit_of_a_request_that_is_not_live(ser
     assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
 
 
+def test_a_commit_whose_reply_has_not_arrived_outlives_a_step_its_request_was_not_live_in(server, scheduler):
+    """vLLM skips a request while its committed keys answer "hit_pending", so the
+    request is not live in the step that sent its commit. The commit is kept until
+    its reply arrives, so the next step finds the keys pinned."""
+    assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
+    assert scheduler.commit_hits("req-1", [KEY_A])  # step N: vLLM skips the request
+    scheduler.end_step([])  # the reply has not arrived yet
+    roundtrip(scheduler)
+    assert scheduler.lookup("req-1", KEY_A) == "hit"  # step N+1: the reply has arrived
+    assert scheduler.commit_hits("req-1", [KEY_A])
+    assert server.sent(Release) == []
+    assert len(server.sent(CommitHits)) == 1
+
+
 # --- Stores -----------------------------------------------------------------------
 
 
