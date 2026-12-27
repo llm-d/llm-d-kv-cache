@@ -3,13 +3,16 @@
 import contextlib
 import logging
 import multiprocessing
+import multiprocessing.queues
 import os
+import queue
 import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from utils.logging_helpers import send_stats_to_queue
+from utils.file_age import is_recently_accessed
+from utils.logging_helpers import AGGREGATED_LOGGING_INTERVAL_SECONDS, send_stats_to_queue
 from utils.system import setup_logging
 
 # Module-level logger for functions
@@ -23,6 +26,30 @@ MINUTES_TO_SECONDS = 60.0  # Conversion factor from minutes to seconds
 QUEUE_FULL_SLEEP_SECONDS = 0.1  # Sleep duration when queue is full
 DISCOVERY_LOG_INTERVAL = 10000  # Log every N files discovered
 QUEUE_PUT_TIMEOUT_SECONDS = 0.1  # Timeout for non-blocking queue put
+RESCAN_DELAY_MIN_SECONDS = 1.0  # Wait between sweeps that queued files
+RESCAN_DELAY_MAX_SECONDS = 60.0  # Cap for the backoff after sweeps that queued nothing
+RESCAN_DELAY_DELETING_MAX_SECONDS = 5.0  # Lower cap while deletion is on: hot files cool down
+
+
+def next_rescan_delay(previous_delay: float, queued_this_sweep: int, deleting: bool = False) -> float:
+    """Back off between sweeps that queue nothing (e.g. every file is still hot)."""
+    if queued_this_sweep > 0:
+        return RESCAN_DELAY_MIN_SECONDS
+    cap = RESCAN_DELAY_DELETING_MAX_SECONDS if deleting else RESCAN_DELAY_MAX_SECONDS
+    return min(previous_delay * 2, cap)
+
+
+def wait_before_rescan(delay: float, deletion_event, shutdown_event) -> None:
+    """Sleep up to `delay`, waking early on shutdown or when deletion turns on."""
+    was_deleting = deletion_event.is_set()
+    deadline = time.monotonic() + delay
+    while not shutdown_event.is_set():
+        remaining = deadline - time.monotonic()
+        deleting = deletion_event.is_set()
+        if remaining <= 0 or (deleting and not was_deleting):
+            return
+        was_deleting = deleting
+        shutdown_event.wait(min(remaining, 0.5))
 
 
 def safe_scandir(path: str) -> Iterator[os.DirEntry]:
@@ -193,17 +220,18 @@ def stream_cache_files_with_mapper(
                 continue
             has_hex3_dirs = True
 
-            # If the hex3 directory itself is empty, queue it!
-            if is_dir_empty(hex3_dir.path):
-                queue_folder(hex3_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
-                continue
-
-            # Apply hex modulo filtering for load balancing across crawlers.
+            # Apply hex modulo filtering before listing the bucket, so each crawler
+            # only opens the buckets of its own shard.
             hex_int = hex_to_int(hex3_dir.name)
             if hex_int is None:
                 continue
             hex_mod = hex_int % HEX_MODULO_BASE
             if not (modulo_range_min <= hex_mod <= modulo_range_max):
+                continue
+
+            # If the hex3 directory itself is empty, queue it!
+            if is_dir_empty(hex3_dir.path):
+                queue_folder(hex3_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
                 continue
 
             has_hex2_dirs = False
@@ -227,6 +255,28 @@ def stream_cache_files_with_mapper(
 
         if not has_hex3_dirs:
             queue_folder(rank_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
+
+
+def admitted_files(
+    file_stream, get_queue_size, deletion_event, shutdown_event, min_queue_size, max_queue_size, on_pause=None
+):
+    """Pause before advancing traversal while the current queue target is full.
+
+    Queue size is approximate: callers retry a bounded put before advancing.
+    Recheck pressure on each wake so a full prefill queue can resume immediately
+    when deletion activates. Event.wait also makes shutdown interrupt the pause.
+    """
+    while not shutdown_event.is_set():
+        target = max_queue_size if deletion_event.is_set() else min_queue_size
+        if get_queue_size() >= target:
+            if on_pause is not None:
+                on_pause()
+            shutdown_event.wait(QUEUE_FULL_SLEEP_SECONDS)
+            continue
+        try:
+            yield next(file_stream)
+        except StopIteration:
+            return
 
 
 def crawler_process(
@@ -298,8 +348,32 @@ def crawler_process(
         nonlocal empty_folders_queued
         empty_folders_queued += 1
 
+    def report_stats():
+        nonlocal last_stats_send_time
+        if time.time() - last_stats_send_time < AGGREGATED_LOGGING_INTERVAL_SECONDS:
+            return
+        queue_size = get_queue_size()
+        last_stats_send_time = send_stats_to_queue(
+            result_queue,
+            "crawler_stats",
+            process_num,
+            {
+                "files_discovered": files_discovered,
+                "files_queued": files_queued,
+                "files_skipped": files_skipped,
+                "files_skipped_stat_error": files_skipped_stat_error,
+                "empty_folders_queued": empty_folders_queued,
+                "queue_size": queue_size,
+                "deletion_active": deletion_event.is_set(),
+            },
+            last_stats_send_time,
+            interval=AGGREGATED_LOGGING_INTERVAL_SECONDS,
+        )
+
+    rescan_delay = RESCAN_DELAY_MIN_SECONDS
     try:
         while not shutdown_event.is_set():
+            queued_before_sweep = files_queued
             # Stream files from assigned hex range using FileMapper
             hex_bucket_len = config_dict.get("hex_bucket_len", 3)
             file_stream = stream_cache_files_with_mapper(
@@ -311,19 +385,25 @@ def crawler_process(
                 dir_cleanup_ttl_seconds=config_dict.get("dir_cleanup_ttl_seconds", 0.0),
             )
 
-            for file_path in file_stream:
+            for file_path in admitted_files(
+                file_stream,
+                get_queue_size,
+                deletion_event,
+                shutdown_event,
+                min_queue_size,
+                max_queue_size,
+                report_stats,
+            ):
                 files_discovered += 1
                 current_time = time.time()
+                report_stats()
 
                 # Check file access time - skip recently accessed files
                 # Note: relatime filesystem may not update atime on every access
                 # This can cause false positives (deleting "hot" files)
                 try:
                     file_stat = file_path.stat()
-                    file_atime = file_stat.st_atime  # Last access time
-                    time_since_access = current_time - file_atime
-
-                    if time_since_access < access_time_threshold_seconds:
+                    if is_recently_accessed(file_stat.st_atime, current_time, access_time_threshold_seconds):
                         # File was accessed recently - skip it
                         files_skipped += 1
                         continue
@@ -335,83 +415,64 @@ def crawler_process(
                         stat_error_samples.append(f"{file_path}: {type(e).__name__}: {e}")
                     continue
 
-                # Determine target queue size based on deletion state
-                if deletion_event.is_set():
-                    # Deletion is ON: fill up to MAXQ
-                    target_size = max_queue_size
-                    queue_size = get_queue_size()
-
-                    if queue_size >= target_size:
-                        # Queue is full - slow down
-                        time.sleep(QUEUE_FULL_SLEEP_SECONDS)
+                # Hold this candidate across queue races rather than discarding
+                # it. The queue enforces MAXQ; only idle MINQ needs a soft gate.
+                while not shutdown_event.is_set():
+                    target_size = max_queue_size if deletion_event.is_set() else min_queue_size
+                    if not deletion_event.is_set() and get_queue_size() >= min_queue_size:
+                        report_stats()
+                        shutdown_event.wait(QUEUE_FULL_SLEEP_SECONDS)
                         continue
+                    try:
+                        file_queue.put(str(file_path), timeout=QUEUE_PUT_TIMEOUT_SECONDS)
+                        break
+                    except queue.Full:
+                        report_stats()
                 else:
-                    # Deletion is OFF: pre-fill up to MINQ (for fast start when triggered)
-                    target_size = min_queue_size
+                    break
+
+                files_queued += 1
+
+                # Log progress periodically
+                if files_queued % 1000 == 0:
                     queue_size = get_queue_size()
+                    deletion_state = "ON" if deletion_event.is_set() else "OFF"
+                    logger.debug(
+                        f"Queued {files_queued} files "
+                        f"(discovered {files_discovered}, "
+                        f"queue={queue_size}/{target_size}, "
+                        f"deletion={deletion_state})"
+                    )
 
-                    if queue_size >= target_size:
-                        # Queue is pre-filled - just discover, don't queue
-                        if files_discovered % DISCOVERY_LOG_INTERVAL == 0:
-                            logger.debug(
-                                f"Crawler P{process_num} pre-fill complete: "
-                                f"queue={queue_size}/{target_size}, "
-                                f"discovered={files_discovered}"
-                            )
-                        continue
+                # Log every N files discovered (even if not queued)
+                if files_discovered % DISCOVERY_LOG_INTERVAL == 0 and files_discovered > 0:
+                    queue_size = get_queue_size()
+                    deletion_state = "ON" if deletion_event.is_set() else "OFF"
+                    logger.debug(
+                        f"Discovered {files_discovered} files total "
+                        f"(queued {files_queued}, queue={queue_size}, deletion={deletion_state})"
+                    )
 
-                # Queue the file
-                try:
-                    file_queue.put(str(file_path), timeout=1.0)
-                    files_queued += 1
+            # If we've scanned everything, wait before rescanning. Back off while
+            # sweeps queue nothing, so an idle cache is not re-stat'ed every second.
+            # Pre-filling the queue while deletion is off is not urgent: deletion turning
+            # on wakes the wait below, so only queued work during deletion resets it.
+            deleting = deletion_event.is_set()
+            queued = files_queued - queued_before_sweep if deleting else 0
+            rescan_delay = next_rescan_delay(rescan_delay, queued, deleting)
+            wait_before_rescan(rescan_delay, deletion_event, shutdown_event)
 
-                    # Log progress periodically
-                    if files_queued % 1000 == 0:
-                        queue_size = get_queue_size()
-                        deletion_state = "ON" if deletion_event.is_set() else "OFF"
-                        logger.debug(
-                            f"Queued {files_queued} files "
-                            f"(discovered {files_discovered}, "
-                            f"queue={queue_size}/{target_size}, "
-                            f"deletion={deletion_state})"
-                        )
-
-                    # Log every N files discovered (even if not queued)
-                    if files_discovered % DISCOVERY_LOG_INTERVAL == 0 and files_discovered > 0:
-                        queue_size = get_queue_size()
-                        deletion_state = "ON" if deletion_event.is_set() else "OFF"
-                        logger.debug(
-                            f"Discovered {files_discovered} files total "
-                            f"(queued {files_queued}, queue={queue_size}, deletion={deletion_state})"
-                        )
-                except Exception:
-                    # Queue full or timeout - continue discovering
-                    time.sleep(QUEUE_FULL_SLEEP_SECONDS)
-
-            # If we've scanned everything, wait a bit before rescanning
-            time.sleep(1.0)
-
-            # Send stats to result_queue for aggregated logging
-            queue_size = get_queue_size()
-            last_stats_send_time = send_stats_to_queue(
-                result_queue,
-                "crawler_stats",
-                process_num,
-                {
-                    "files_discovered": files_discovered,
-                    "files_queued": files_queued,
-                    "files_skipped": files_skipped,
-                    "files_skipped_stat_error": files_skipped_stat_error,
-                    "empty_folders_queued": empty_folders_queued,
-                    "queue_size": queue_size,
-                    "deletion_active": deletion_event.is_set(),
-                },
-                last_stats_send_time,
-            )
+            report_stats()
 
     except Exception as e:
         logger.exception(f"Crawler P{process_num} error: {e}")
     finally:
+        if shutdown_event.is_set():
+            # The consumers stop too. Queued paths are only candidates, so do not
+            # wait at exit for someone to read them.
+            for queued in (file_queue, folder_queue):
+                if isinstance(queued, multiprocessing.queues.Queue):
+                    queued.cancel_join_thread()
         logger.info(
             f"Crawler P{process_num} stopping - discovered {files_discovered}, "
             f"queued {files_queued}, skipped {files_skipped} (access_time), "

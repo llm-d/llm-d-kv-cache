@@ -4,35 +4,48 @@ import contextlib
 import json
 import logging
 import multiprocessing
+import multiprocessing.queues
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
+from config import DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES
+from utils.file_age import is_recently_accessed
 from utils.system import setup_logging
 
 # Constants for timing
 PARTIAL_BATCH_TIMEOUT_SECONDS = 5.0  # Process partial batch after N seconds of inactivity
 
-_model_name_cache: dict[str, str | None] = {}
+_model_name_cache: dict[str, str] = {}
+# Base dirs whose config.json could not be read, mapped to the monotonic time
+# of the failed read. Failures are retried after MODEL_NAME_RETRY_SECONDS so a
+# transient read error does not stop BlockRemoved events for that model.
+_model_name_misses: dict[str, float] = {}
+MODEL_NAME_RETRY_SECONDS = 30.0
+
+# Hash stem of a FileMapper file name: whole hex bytes, at least 8 (16 chars).
+_BLOCK_HASH_STEM_RE = re.compile(r"(?:[0-9a-fA-F]{2}){8,}")
 
 
 def extract_block_hash(file_path: str) -> int | None:
-    """Extract block hash from a file path like .../abc/de_g0/abcdef0123456789.bin"""
+    """Extract the block hash from a file path like .../abc/de_g0/<hash_hex>.bin
+
+    FileMapper names files with the full hash (``bytes.hex()``): 64 hex chars for
+    sha256, 32 for xxhash, 16 for caches written before the full-hash naming.
+    The full-width value is returned on purpose: StorageEventPublisher masks
+    it to 64 bits with the same ``_hash_to_uint64`` it applies to BlockStored hashes,
+    so removed and stored keys cannot drift apart. Do not truncate here.
+    """
     basename = os.path.basename(file_path)
     if not basename.endswith(".bin"):
         return None
 
     hex_str = basename[:-4]
-    if len(hex_str) != 16:
+    if not _BLOCK_HASH_STEM_RE.fullmatch(hex_str):
         return None
-
-    try:
-        return int(hex_str, 16)
-    except ValueError:
-        return None
+    return int(hex_str, 16)
 
 
 def extract_model_name(file_path: str, cache_path: str) -> str | None:
@@ -60,16 +73,30 @@ def extract_model_name(file_path: str, cache_path: str) -> str | None:
 
     base_dir_path = os.path.join(cache_path, match.group(1))
 
-    if base_dir_path in _model_name_cache:
-        return _model_name_cache[base_dir_path]
+    cached = _model_name_cache.get(base_dir_path)
+    if cached is not None:
+        return cached
+
+    now = time.monotonic()
+    missed_at = _model_name_misses.get(base_dir_path)
+    if missed_at is not None and now - missed_at < MODEL_NAME_RETRY_SECONDS:
+        return None
 
     config_path = os.path.join(base_dir_path, "config.json")
     try:
         with open(config_path) as f:
-            model_name = json.load(f).get("model_name")
-    except (OSError, json.JSONDecodeError):
+            config = json.load(f)
+        model_name = config.get("model_name") if isinstance(config, dict) else None
+    except (OSError, ValueError):
         model_name = None
 
+    if not isinstance(model_name, str) or not model_name:
+        # Only successful reads are cached for the process lifetime. A missing,
+        # partially written or unreadable config.json is retried later.
+        _model_name_misses[base_dir_path] = now
+        return None
+
+    _model_name_misses.pop(base_dir_path, None)
     _model_name_cache[base_dir_path] = model_name
     return model_name
 
@@ -79,82 +106,68 @@ def delete_batch(
     dry_run: bool,
     logger: logging.Logger,
     folder_queue: Any = None,
+    *,
+    file_access_time_threshold_minutes: float = DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES,
 ) -> tuple[int, int, list[str]]:
     """
-    Delete a batch of files using xargs rm -f (batch deletion).
+    Delete a batch of files with os.unlink.
 
-    If xargs fails, logs error and skips the batch (files will be retried in next cycle).
+    Files that fail to delete are skipped and retried by a later crawl.
 
     On success, the parent directory of each deleted file is offered to
     folder_queue (if provided) so the folder cleaner can reap it once empty.
 
     Returns: (files_deleted, bytes_freed, deleted_paths)
     """
-    if dry_run:
-        logger.debug(f"[DRY RUN] Would delete {len(file_paths)} files")
-        return len(file_paths), 0, []
+    deleted_paths = []
+    freed = 0
+    cold = 0
+    hot_skipped = 0
+    access_time_threshold_seconds = file_access_time_threshold_minutes * 60.0
+    now = time.time()
 
-    valid_paths = []
-    total_bytes = 0
-
-    # Validate paths and calculate total size
+    # Candidates may have become hot while waiting in the queue. Recheck the
+    # age right before each unlink, reusing the stat that gives the size. This
+    # is not atomic with unlink, and still depends on the filesystem/connector
+    # reporting accurate atime.
     for path_str in file_paths:
         try:
-            file_path = Path(path_str)
-            if file_path.exists():
-                stat = file_path.stat()
-                valid_paths.append(path_str)
-                total_bytes += stat.st_size
-        except Exception:
+            stat = os.stat(path_str)
+        except OSError:
             continue
+        if is_recently_accessed(stat.st_atime, now, access_time_threshold_seconds):
+            hot_skipped += 1
+            continue
+        cold += 1
+        if dry_run:
+            continue
+        try:
+            os.unlink(path_str)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logger.debug("Failed to delete %s: %s", path_str, e)
+            continue
+        deleted_paths.append(path_str)
+        freed += stat.st_size
 
-    if not valid_paths:
-        # All files in batch don't exist (already deleted or invalid paths)
-        # This is normal - files may have been deleted between queuing and processing
-        # or the same files were queued multiple times
-        return 0, 0, []
+    if hot_skipped:
+        logger.info("Skipped %d recently accessed candidates in deletion batch", hot_skipped)
 
-    # Use xargs rm -f for batch deletion
-    # Use null-terminated input for xargs -0 (safe handling of file paths with special characters)
-    try:
-        input_data = "\0".join(valid_paths).encode("utf-8")
-        result = subprocess.run(
-            ["xargs", "-0", "rm", "-f"],
-            input=input_data,
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
+    if dry_run:
+        if cold:
+            logger.debug(f"[DRY RUN] Would delete {cold} files")
+        return cold, 0, []
 
-        if result.returncode == 0:
-            # Offer each freshly-emptied parent directory to the folder cleaner.
-            # We just removed these files, so the parent is a deletion candidate;
-            # os.rmdir in the cleaner is a no-op if another file lands there first.
-            if folder_queue is not None:
-                for parent in {str(Path(f).parent) for f in valid_paths}:
-                    with contextlib.suppress(Exception):
-                        folder_queue.put_nowait(parent)
-            return len(valid_paths), total_bytes, valid_paths
-        else:
-            # Log error and skip batch - files will be retried in next cycle
-            logger.error(
-                f"xargs rm failed (returncode={result.returncode}), skipping batch of {len(valid_paths)} files. "
-                f"Files will be retried in next cycle."
-            )
-            if result.stderr:
-                logger.debug(f"xargs stderr: {result.stderr.decode('utf-8', errors='ignore')}")
-            return 0, 0, []
-    except subprocess.TimeoutExpired:
-        logger.error(
-            f"xargs rm timed out, skipping batch of {len(valid_paths)} files. Files will be retried in next cycle."
-        )
-        return 0, 0, []
-    except Exception as e:
-        logger.error(
-            f"Batch deletion error: {e}, skipping batch of {len(valid_paths)} files. "
-            f"Files will be retried in next cycle."
-        )
-        return 0, 0, []
+    # Offer each freshly-emptied parent directory to the folder cleaner.
+    # os.rmdir in the cleaner is a no-op if another file lands there first.
+    if folder_queue is not None:
+        for parent in {os.path.dirname(f) for f in deleted_paths}:
+            with contextlib.suppress(Exception):
+                folder_queue.put_nowait(parent)
+    if len(deleted_paths) < cold:
+        logger.info("Deleted %d of %d files in batch", len(deleted_paths), cold)
+    return len(deleted_paths), freed, deleted_paths
 
 
 def delete_file_batch(
@@ -169,6 +182,8 @@ def delete_file_batch(
     folder_queue: Any = None,
     event_publisher=None,
     cache_path=None,
+    *,
+    file_access_time_threshold_minutes: float = DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES,
 ) -> tuple[int, int, float]:
     """
     Process a batch of files for deletion and report progress to main process.
@@ -176,15 +191,32 @@ def delete_file_batch(
     Returns: (updated_total_files_deleted, updated_total_bytes_freed, batch_start_time)
     """
     batch_start_time = time.time()
-    deleted, freed, deleted_paths = delete_batch(batch, dry_run, logger, folder_queue=folder_queue)
+    deleted, freed, deleted_paths = delete_batch(
+        batch,
+        dry_run,
+        logger,
+        folder_queue=folder_queue,
+        file_access_time_threshold_minutes=file_access_time_threshold_minutes,
+    )
 
     if deleted_paths and event_publisher is not None and cache_path is not None:
         model_hashes = {}
+        unknown_model = 0
         for p in deleted_paths:
             h = extract_block_hash(p)
+            if h is None:
+                continue
             model = extract_model_name(p, str(cache_path))
-            if h is not None and model is not None:
-                model_hashes.setdefault(model, []).append(h)
+            if model is None:
+                unknown_model += 1
+                continue
+            model_hashes.setdefault(model, []).append(h)
+
+        if unknown_model:
+            logger.warning(
+                "Skipped BlockRemoved events for %d deleted blocks: model name not found in config.json",
+                unknown_model,
+            )
 
         for model, hashes in model_hashes.items():
             try:
@@ -226,6 +258,7 @@ def deleter_process(
 
     batch_size = config_dict["deletion_batch_size"]
     dry_run = config_dict["dry_run"]
+    file_access_time_threshold_minutes = config_dict["file_access_time_threshold_minutes"]
 
     logger.info(f"Deleter P{process_num} started - batch size: {batch_size}, dry_run: {dry_run}")
 
@@ -283,6 +316,7 @@ def deleter_process(
                                 folder_queue,
                                 event_publisher,
                                 cache_path,
+                                file_access_time_threshold_minutes=file_access_time_threshold_minutes,
                             )
                             current_batch = []
 
@@ -321,6 +355,7 @@ def deleter_process(
                             folder_queue,
                             event_publisher,
                             cache_path,
+                            file_access_time_threshold_minutes=file_access_time_threshold_minutes,
                         )
                         current_batch = []
                         last_batch_check_time = current_time
@@ -354,11 +389,15 @@ def deleter_process(
                 folder_queue,
                 event_publisher,
                 cache_path,
+                file_access_time_threshold_minutes=file_access_time_threshold_minutes,
             )
 
     except Exception as e:
         logger.exception(f"Deleter P{process_num} error: {e}")
     finally:
+        if shutdown_event.is_set() and isinstance(folder_queue, multiprocessing.queues.Queue):
+            # The folder cleaner stops too, so do not wait at exit for it to read.
+            folder_queue.cancel_join_thread()
         logger.info(
             f"Deleter P{process_num} stopping - deleted {total_files_deleted} files, "
             f"{total_bytes_freed / (1024**3):.2f}GB"
