@@ -21,6 +21,7 @@ DEFAULT_STORAGE_EVENTS_ENDPOINT = ""
 DEFAULT_ENABLE_DIR_CLEANUP = True
 DEFAULT_DIR_CLEANUP_TTL_SECONDS = 120.0
 DEFAULT_DELETER_STALL_TIMEOUT_SECONDS = 300.0
+DEFAULT_CRAWLER_STALL_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass
@@ -48,6 +49,8 @@ class Config:
     dir_cleanup_ttl_seconds: float = DEFAULT_DIR_CLEANUP_TTL_SECONDS
     # Replace the deleter once when one stat or unlink runs longer than this; 0 disables (default: 300s)
     deleter_stall_timeout_seconds: float = DEFAULT_DELETER_STALL_TIMEOUT_SECONDS
+    # Replace a crawler once when one filesystem call runs longer than this; 0 disables (default: 300s)
+    crawler_stall_timeout_seconds: float = DEFAULT_CRAWLER_STALL_TIMEOUT_SECONDS
     # log_file_path: Optional file logging for persistent log storage and debugging
     log_file_path: str | None = None  # Optional file path to write logs to (default: None, stdout only)
     storage_events_endpoint: str = ""  # Storage events publisher endpoint
@@ -71,6 +74,7 @@ class Config:
             "enable_dir_cleanup": self.enable_dir_cleanup,
             "dir_cleanup_ttl_seconds": self.dir_cleanup_ttl_seconds,
             "deleter_stall_timeout_seconds": self.deleter_stall_timeout_seconds,
+            "crawler_stall_timeout_seconds": self.crawler_stall_timeout_seconds,
         }
 
     @classmethod
@@ -101,5 +105,8 @@ class Config:
             dir_cleanup_ttl_seconds=float(os.getenv("DIR_CLEANUP_TTL_SECONDS", str(DEFAULT_DIR_CLEANUP_TTL_SECONDS))),
             deleter_stall_timeout_seconds=float(
                 os.getenv("DELETER_STALL_TIMEOUT_SECONDS", str(DEFAULT_DELETER_STALL_TIMEOUT_SECONDS))
+            ),
+            crawler_stall_timeout_seconds=float(
+                os.getenv("CRAWLER_STALL_TIMEOUT_SECONDS", str(DEFAULT_CRAWLER_STALL_TIMEOUT_SECONDS))
             ),
         )

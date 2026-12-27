@@ -76,6 +76,9 @@ config:
   # Replace the deleter once when one stat or unlink runs longer than this
   # (seconds); 0 disables
   deleterStallTimeoutSeconds: 300
+  # Replace a crawler once when one filesystem call runs longer than this
+  # (seconds); 0 disables
+  crawlerStallTimeoutSeconds: 300
 
   # Empty Directory Cleanup
   # Run the background folder cleaner that removes empty cache directories

@@ -3,7 +3,6 @@
 import contextlib
 import logging
 import multiprocessing
-import multiprocessing.queues
 import os
 import queue
 import time
@@ -13,6 +12,8 @@ from typing import Any
 
 from utils.file_age import is_recently_accessed
 from utils.logging_helpers import AGGREGATED_LOGGING_INTERVAL_SECONDS, send_stats_to_queue
+from utils.pipe_queue import BoundedPipeQueue
+from utils.stall import OpWatch, watched
 from utils.system import setup_logging
 
 # Module-level logger for functions
@@ -59,17 +60,29 @@ def wait_before_rescan(delay: float, deletion_event, shutdown_event, was_deletin
         shutdown_event.wait(min(remaining, 0.5))
 
 
-def safe_scandir(path: str) -> Iterator[os.DirEntry]:
+def safe_scandir(path: str, op_watch: OpWatch | None = None) -> Iterator[os.DirEntry]:
     """
     Safely scan a directory, handling filesystem errors.
 
-    Returns an iterator of directory entries, or empty iterator on error.
+    Yields directory entries, or nothing when the directory cannot be opened.
     This reduces exception handling duplication while maintaining streaming behavior.
+    Opening it and each step to the next entry are recorded on op_watch (if provided).
     """
     try:
-        return os.scandir(path)
+        entries = watched(op_watch, path, os.scandir)
     except (OSError, PermissionError):
-        return iter([])
+        return
+
+    def next_entry(_: str) -> os.DirEntry | None:
+        entry = next(entries, None)
+        if entry is not None:
+            with contextlib.suppress(OSError):
+                entry.is_dir()  # takes a stat on some filesystems; the entry keeps the answer
+        return entry
+
+    with entries:
+        while (entry := watched(op_watch, path, next_entry)) is not None:
+            yield entry
 
 
 def hex_to_int(hex_str: str) -> int | None:
@@ -112,7 +125,7 @@ def get_hex_modulo_ranges(num_processes: int = 8) -> list[tuple[int, int]]:
     return ranges
 
 
-def _iter_rank_dirs(cache_path: Path) -> Iterator[os.DirEntry]:
+def _iter_rank_dirs(cache_path: Path, op_watch: OpWatch | None = None) -> Iterator[os.DirEntry]:
     """
     Recursively yield directories that directly contain first-level hex buckets.
 
@@ -123,7 +136,7 @@ def _iter_rank_dirs(cache_path: Path) -> Iterator[os.DirEntry]:
     stack: list[str] = [str(cache_path)]
     while stack:
         current = stack.pop()
-        for entry in safe_scandir(current):
+        for entry in safe_scandir(current, op_watch):
             # follow_symlinks=False: avoid unbounded recursion if a symlink
             # cycle is present under the cache root.
             if not entry.is_dir(follow_symlinks=False):
@@ -132,7 +145,7 @@ def _iter_rank_dirs(cache_path: Path) -> Iterator[os.DirEntry]:
             # Detect if this directory directly contains valid first-level hex buckets.
             # We check if any of its subdirectories are valid hex buckets (e.g., len 2, 3, or 4).
             is_hex_parent = False
-            for sub_entry in safe_scandir(entry.path):
+            for sub_entry in safe_scandir(entry.path, op_watch):
                 if sub_entry.is_dir() and len(sub_entry.name) in (2, 3, 4) and hex_to_int(sub_entry.name) is not None:
                     is_hex_parent = True
                     break
@@ -159,6 +172,7 @@ def queue_folder(
     folder_queue: Any,
     on_empty_folder_discovered: Any,
     min_age_seconds: float = 0.0,
+    op_watch: OpWatch | None = None,
 ):
     """Offer an empty folder to the background cleaner.
 
@@ -171,7 +185,7 @@ def queue_folder(
     """
     if min_age_seconds > 0.0:
         try:
-            if time.time() - os.stat(folder_path).st_mtime < min_age_seconds:
+            if time.time() - watched(op_watch, folder_path, os.stat).st_mtime < min_age_seconds:
                 return
         except OSError:
             # Vanished or unreadable - nothing to clean up.
@@ -190,6 +204,7 @@ def stream_cache_files_with_mapper(
     on_empty_folder_discovered: Any = None,
     folder_queue: Any = None,
     dir_cleanup_ttl_seconds: float = 0.0,
+    op_watch: OpWatch | None = None,
 ) -> Iterator[Path]:
     """
     Stream cache files under the collapsed FileMapper layout introduced in #585.
@@ -206,23 +221,26 @@ def stream_cache_files_with_mapper(
     Empty directories encountered along the way are offered to the folder
     cleaner via folder_queue, subject to the dir_cleanup_ttl_seconds age guard.
 
+    Each filesystem call is recorded on op_watch (if provided) so the main
+    process can tell a call that never returns from a paused crawler.
+
     Yields Path objects.
     """
-    if not cache_path.exists():
+    if not watched(op_watch, str(cache_path), os.path.exists):
         logger.warning(f"cache_path does not exist: {cache_path}")
         return
 
     modulo_range_min, modulo_range_max = hex_modulo_range if hex_modulo_range else (0, HEX_MODULO_BASE - 1)
 
-    for rank_dir in _iter_rank_dirs(cache_path):
+    for rank_dir in _iter_rank_dirs(cache_path, op_watch):
         # If the rank directory itself is empty, queue it!
-        if is_dir_empty(rank_dir.path):
-            queue_folder(rank_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
+        if watched(op_watch, rank_dir.path, is_dir_empty):
+            queue_folder(rank_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds, op_watch)
             continue
 
         has_hex3_dirs = False
         # Iterate first-level hex buckets (hex_bucket_len hex chars).
-        for hex3_dir in safe_scandir(rank_dir.path):
+        for hex3_dir in safe_scandir(rank_dir.path, op_watch):
             if not hex3_dir.is_dir() or len(hex3_dir.name) != hex_bucket_len:
                 continue
             has_hex3_dirs = True
@@ -237,31 +255,33 @@ def stream_cache_files_with_mapper(
                 continue
 
             # If the hex3 directory itself is empty, queue it!
-            if is_dir_empty(hex3_dir.path):
-                queue_folder(hex3_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
+            if watched(op_watch, hex3_dir.path, is_dir_empty):
+                queue_folder(hex3_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds, op_watch)
                 continue
 
             has_hex2_dirs = False
             # Iterate second-level buckets ({hh}_g{group_idx} or similar).
-            for hex2_dir in safe_scandir(hex3_dir.path):
+            for hex2_dir in safe_scandir(hex3_dir.path, op_watch):
                 if not hex2_dir.is_dir():
                     continue
                 has_hex2_dirs = True
 
                 has_bin_files = False
-                for bin_file_entry in safe_scandir(hex2_dir.path):
+                for bin_file_entry in safe_scandir(hex2_dir.path, op_watch):
                     if bin_file_entry.is_file() and bin_file_entry.name.endswith(".bin"):
                         has_bin_files = True
                         yield Path(bin_file_entry.path)
 
                 if not has_bin_files:
-                    queue_folder(hex2_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
+                    queue_folder(
+                        hex2_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds, op_watch
+                    )
 
             if not has_hex2_dirs:
-                queue_folder(hex3_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
+                queue_folder(hex3_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds, op_watch)
 
         if not has_hex3_dirs:
-            queue_folder(rank_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds)
+            queue_folder(rank_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds, op_watch)
 
 
 def admitted_files(
@@ -292,15 +312,17 @@ def crawler_process(
     cache_path: Path,
     config_dict: dict,
     deletion_event: multiprocessing.Event,
-    file_queue: multiprocessing.Queue,
+    file_queue: BoundedPipeQueue,
     result_queue: multiprocessing.Queue,
     shutdown_event: multiprocessing.Event,
     folder_queue: Any = None,
+    op_watch: OpWatch | None = None,
 ):
     """
     Crawler process (P1-PN): Discovers files and queues them for deletion.
 
-    Uses streaming discovery to avoid memory accumulation.
+    Uses streaming discovery to avoid memory accumulation. A finished sweep
+    counts as progress on op_watch (if provided).
     """
     process_num = process_id + 1  # P1-PN
     log_file = config_dict.get("log_file_path")
@@ -390,6 +412,7 @@ def crawler_process(
                 on_empty_folder_discovered=on_empty_folder,
                 folder_queue=folder_queue,
                 dir_cleanup_ttl_seconds=config_dict.get("dir_cleanup_ttl_seconds", 0.0),
+                op_watch=op_watch,
             )
 
             for file_path in admitted_files(
@@ -409,7 +432,7 @@ def crawler_process(
                 # Note: relatime filesystem may not update atime on every access
                 # This can cause false positives (deleting "hot" files)
                 try:
-                    file_stat = file_path.stat()
+                    file_stat = watched(op_watch, str(file_path), os.stat)
                     if is_recently_accessed(file_stat.st_atime, current_time, access_time_threshold_seconds):
                         # File was accessed recently - skip it
                         files_skipped += 1
@@ -460,6 +483,9 @@ def crawler_process(
                         f"(queued {files_queued}, queue={queue_size}, deletion={deletion_state})"
                     )
 
+            if op_watch is not None:
+                op_watch.advance()
+
             # If we've scanned everything, wait before rescanning. Back off while
             # sweeps queue nothing, so an idle cache is not re-stat'ed every second.
             # Pre-filling the queue while deletion is off is not urgent: deletion turning
@@ -474,10 +500,6 @@ def crawler_process(
     except Exception as e:
         logger.exception(f"Crawler P{process_num} error: {e}")
     finally:
-        if shutdown_event.is_set() and isinstance(file_queue, multiprocessing.queues.Queue):
-            # The deleter stops too. Queued paths are only candidates, so do not
-            # wait at exit for someone to read them.
-            file_queue.cancel_join_thread()
         logger.info(
             f"Crawler P{process_num} stopping - discovered {files_discovered}, "
             f"queued {files_queued}, skipped {files_skipped} (access_time), "

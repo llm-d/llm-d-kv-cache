@@ -27,7 +27,7 @@ from utils.logging_helpers import (
     AGGREGATED_LOGGING_INTERVAL_SECONDS,
     log_aggregated_stats,
 )
-from utils.pipe_queue import PipeQueue
+from utils.pipe_queue import BoundedPipeQueue, PipeQueue
 from utils.stall import OpWatch, StallGuard
 from utils.system import setup_logging
 
@@ -52,19 +52,20 @@ class PVCEvictor:
         # Inter-Process Communication:
         # - shutdown_event: multiprocessing.Event - shared boolean flag, all processes check this in their loops
         # - deletion_event: multiprocessing.Event - shared boolean flag, activator controls deleter via this
-        # - deletion_queue: multiprocessing.Queue - FIFO queue, crawlers put files, deleter gets files
+        # - deletion_queue: BoundedPipeQueue - FIFO queue, crawlers put files, deleter gets files
         # - result_queue: PipeQueue - FIFO queue, all processes report to main
         # - folder_queue: PipeQueue - FIFO queue, crawlers and deleter put emptied folders, folder cleaner gets them
         # Events use shared memory, queues use pipes with pickling
         #
-        # The main process may kill the deleter during a stat or unlink, and keeps
-        # it there until it is dead (OpWatch.hold). The deleter writes only to the
-        # two PipeQueues, which stay usable for the others then, and never reads
-        # deletion_queue during such a call.
+        # The main process may kill a crawler or the deleter during a filesystem
+        # call, and keeps it there until it is dead (OpWatch.hold), so it holds no
+        # event lock then. The queues have no locks and stay usable for the others.
 
         # Initialize shared objects for IPC
         self.deletion_event = multiprocessing.Event()  # Activator controls Deleter, Crawlers check this
-        self.deletion_queue = multiprocessing.Queue(maxsize=config.file_queue_maxsize)  # Crawlers → Deleter
+        self.deletion_queue = BoundedPipeQueue(
+            config.file_queue_maxsize, writers=config.num_crawler_processes
+        )  # Crawlers → Deleter
         self.result_queue = PipeQueue()  # All processes → Main
         self.shutdown_event = multiprocessing.Event()  # All processes check this
 
@@ -83,6 +84,13 @@ class PVCEvictor:
         self.deleter_guard = StallGuard(
             "Deleter", self.deleter_watch, config.deleter_stall_timeout_seconds, self.logger
         )
+        # The same for each crawler. All of them stall together on a hung PVC, so
+        # the main loop waits only briefly for each one to exit.
+        self.crawler_watches = [OpWatch() for _ in range(config.num_crawler_processes)]
+        self.crawler_guards = [
+            StallGuard(f"Crawler P{i + 1}", watch, config.crawler_stall_timeout_seconds, self.logger, join_timeout=1.0)
+            for i, watch in enumerate(self.crawler_watches)
+        ]
 
         total_procs = config.num_crawler_processes + 2
         if config.enable_dir_cleanup:
@@ -151,6 +159,28 @@ class PVCEvictor:
         self.shutdown_event.set()  # Signal all processes to shutdown
         self.deletion_event.clear()  # Stop deletion immediately
 
+    def _start_crawler(self, index: int, hex_range: tuple[int, int], cache_path: Path) -> multiprocessing.Process:
+        """Starts a crawler. A previous crawler with this index must have exited."""
+        self.crawler_watches[index].clear()
+        process = multiprocessing.Process(
+            target=crawler_process,
+            args=(
+                index,
+                hex_range,
+                cache_path,
+                self.config_dict,
+                self.deletion_event,
+                self.deletion_queue.writer(index),
+                self.result_queue,
+                self.shutdown_event,
+                self.folder_queue,
+                self.crawler_watches[index],
+            ),
+            name=f"Crawler-P{index + 1}",
+        )
+        process.start()
+        return process
+
     def _start_deleter(self, process_num: int, cache_path: Path) -> multiprocessing.Process:
         """Starts the deleter. A previous deleter must have exited."""
         self.deleter_watch.clear()
@@ -188,23 +218,7 @@ class PVCEvictor:
         crawler_processes = []
         for i in range(self.config.num_crawler_processes):
             hex_range = hex_ranges[i]
-            process = multiprocessing.Process(
-                target=crawler_process,
-                args=(
-                    i,
-                    hex_range,
-                    cache_path,
-                    self.config_dict,
-                    self.deletion_event,
-                    self.deletion_queue,
-                    self.result_queue,
-                    self.shutdown_event,
-                    self.folder_queue,
-                ),
-                name=f"Crawler-P{i + 1}",
-            )
-            process.start()
-            crawler_processes.append(process)
+            crawler_processes.append(self._start_crawler(i, hex_range, cache_path))
             # Convert decimal range to hex characters for clarity
             modulo_range_min, modulo_range_max = hex_range[0], hex_range[1]
             if modulo_range_min == modulo_range_max:
@@ -374,29 +388,17 @@ class PVCEvictor:
 
                     # Check and restart crawler processes
                     for i, crawler_proc in enumerate(crawler_processes):
+                        start_crawler = functools.partial(self._start_crawler, i, hex_ranges[i], cache_path)
                         if not crawler_proc.is_alive():
                             hex_range = hex_ranges[i]
                             self.logger.error(
                                 f"Crawler P{i + 1} died (exitcode={crawler_proc.exitcode}), "
                                 f"restarting (hex %16 in [{hex_range[0]}, {hex_range[1]}])..."
                             )
-                            crawler_processes[i] = multiprocessing.Process(
-                                target=crawler_process,
-                                args=(
-                                    i,
-                                    hex_range,
-                                    cache_path,
-                                    self.config_dict,
-                                    self.deletion_event,
-                                    self.deletion_queue,
-                                    self.result_queue,
-                                    self.shutdown_event,
-                                    self.folder_queue,
-                                ),
-                                name=f"Crawler-P{i + 1}",
-                            )
-                            crawler_processes[i].start()
+                            crawler_processes[i] = start_crawler()
                             self.logger.info(f"Restarted crawler P{i + 1}")
+                        else:
+                            crawler_processes[i] = self.crawler_guards[i].check(crawler_proc, start_crawler)
 
         except KeyboardInterrupt:
             self.logger.warning("Shutdown requested, stopping all processes...")

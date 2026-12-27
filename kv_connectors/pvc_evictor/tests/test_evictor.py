@@ -186,3 +186,82 @@ def test_deleter_that_exits_late_is_replaced_once(tmp_path, monkeypatch):
     deleters = [p for p in FakeProcess.instances if p.name.startswith("Deleter")]
     assert len(deleters) == 2
     assert evictor.deleter_guard.unhealthy
+
+
+class StallingCrawlerResultQueue:
+    """By the first result, the second crawler's current scandir has run for ten minutes, and so does the next one."""
+
+    def __init__(self, evictor, max_messages):
+        self.evictor = evictor
+        self.remaining = max_messages
+
+    def get(self, timeout=None):
+        watch = self.evictor.crawler_watches[1]
+        if not watch.stalled_for(1e12):
+            watch.begin("/kv/stuck")
+            watch._started.value -= 600
+        self.remaining -= 1
+        if self.remaining <= 0:
+            self.evictor.running = False
+        raise queue.Empty
+
+
+def test_stalled_crawler_is_replaced_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("PVC_MOUNT_PATH", str(tmp_path))
+    monkeypatch.setenv("NUM_CRAWLER_PROCESSES", "2")
+    monkeypatch.setenv("ENABLE_DIR_CLEANUP", "false")
+    monkeypatch.setenv("CRAWLER_STALL_TIMEOUT_SECONDS", "300")
+    monkeypatch.setattr(evictor_module.signal, "signal", lambda *_: None)
+    evictor = evictor_module.PVCEvictor(Config.from_env())
+
+    FakeProcess.instances = []
+    monkeypatch.setattr(evictor_module.multiprocessing, "Process", FakeProcess)
+    monkeypatch.setattr(evictor_module, "PROCESS_HEALTH_CHECK_INTERVAL_SECONDS", 0.0)
+    evictor.result_queue = StallingCrawlerResultQueue(evictor, max_messages=5)
+
+    evictor.run()
+
+    started = [p.name for p in FakeProcess.instances if p.name.startswith("Crawler")]
+    assert started == ["Crawler-P1", "Crawler-P2", "Crawler-P2"]
+    assert [guard.unhealthy for guard in evictor.crawler_guards] == [False, True]
+    replacement = FakeProcess.instances[-1]
+    assert replacement.args[-1] is evictor.crawler_watches[1]
+    assert replacement.args[5]._slot == 1
+
+
+class CrawlerDiesInCallResultQueue:
+    """By the first result, the crawler was killed during a scandir that had run for ten minutes."""
+
+    def __init__(self, evictor, max_messages):
+        self.evictor = evictor
+        self.remaining = max_messages
+        self.died = False
+
+    def get(self, timeout=None):
+        if not self.died:
+            self.died = True
+            self.evictor.crawler_watches[0].begin("/kv/slow")
+            self.evictor.crawler_watches[0]._started.value -= 600
+            next(p for p in FakeProcess.instances if p.name.startswith("Crawler")).alive = False
+        self.remaining -= 1
+        if self.remaining <= 0:
+            self.evictor.running = False
+        raise queue.Empty
+
+
+def test_replacement_of_a_dead_crawler_is_not_taken_for_stalled(tmp_path, monkeypatch):
+    monkeypatch.setenv("PVC_MOUNT_PATH", str(tmp_path))
+    monkeypatch.setenv("NUM_CRAWLER_PROCESSES", "1")
+    monkeypatch.setenv("ENABLE_DIR_CLEANUP", "false")
+    monkeypatch.setattr(evictor_module.signal, "signal", lambda *_: None)
+    evictor = evictor_module.PVCEvictor(Config.from_env())
+
+    FakeProcess.instances = []
+    monkeypatch.setattr(evictor_module.multiprocessing, "Process", FakeProcess)
+    monkeypatch.setattr(evictor_module, "PROCESS_HEALTH_CHECK_INTERVAL_SECONDS", 0.0)
+    evictor.result_queue = CrawlerDiesInCallResultQueue(evictor, max_messages=5)
+
+    evictor.run()
+
+    assert len([p for p in FakeProcess.instances if p.name.startswith("Crawler")]) == 2
+    assert not evictor.crawler_guards[0].unhealthy

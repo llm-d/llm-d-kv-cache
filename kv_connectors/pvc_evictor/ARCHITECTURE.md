@@ -24,7 +24,7 @@ graph TB
         Act[Activator Process<br/>monitors disk usage]
         Del[Deleter Process<br/>batch deletion]
         
-        Queue[multiprocessing.Queue<br/>file paths FIFO]
+        Queue[BoundedPipeQueue<br/>file paths FIFO]
         DelEvent[deletion_event<br/>Event flag]
     end
     
@@ -106,15 +106,20 @@ deletion_event = multiprocessing.Event()  # Activator → Deleter, Crawlers
 shutdown_event = multiprocessing.Event()  # Main → All processes
 
 # Queues (pipes with pickling)
-deletion_queue = multiprocessing.Queue(maxsize=10000)  # Crawlers → Deleter
+deletion_queue = BoundedPipeQueue(maxsize=10000, writers=8)  # Crawlers → Deleter
 result_queue = PipeQueue()  # All → Main
 folder_queue = PipeQueue()  # Crawlers, Deleter → Folder Cleaner
 ```
 
-A killed writer cannot break a `PipeQueue` (`utils/pipe_queue.py`): each item is
-one atomic write to a pipe, without the lock and the background thread of
-`multiprocessing.Queue`. The main process may kill a stalled deleter, so the
-deleter writes to no other queue.
+The main process may kill a crawler or a deleter that is stalled in a filesystem
+call (`utils/stall.py`). That cannot break a `PipeQueue` (`utils/pipe_queue.py`):
+each item is one atomic write to a pipe, without the lock and the background
+thread of `multiprocessing.Queue`.
+
+A `BoundedPipeQueue` also counts its items for the queue targets below. Each
+crawler counts the paths it puts and the deleter those it takes, so no counter
+needs a lock. A kill can leave the count too high. The deleter's next read of the
+pipe sets it right.
 
 ### Communication Patterns
 
@@ -195,6 +200,8 @@ deleter writes to no other queue.
 
 Both waits are shutdown-interruptible. A candidate already discovered is retained
 while retrying a bounded enqueue. Queue targets are approximate across producers.
+The pipe behind the queue holds 1 MiB, about 6,600 paths of 140 characters. While
+deletion is OFF, crawlers cannot pre-fill more than that.
 Pausing traversal also delays empty-directory discovery. The folder cleaner can
 process folders already queued, and crawler statistics continue on timed pauses.
 
@@ -256,6 +263,8 @@ The final check is best effort, not atomic with a concurrent read or unlink.
 3. **File stat errors**: Skip file and continue
 4. **Batch deletion errors**: Log error, skip batch, retry in next cycle
 5. **Process crashes**: Main process detects and restarts
+6. **Stalled filesystem calls**: Main process replaces a stalled crawler or deleter once. Another restart
+   needs progress first: a finished sweep for a crawler, a deleted file for the deleter
 
 ### Shutdown Handling
 
