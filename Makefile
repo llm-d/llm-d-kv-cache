@@ -163,6 +163,7 @@ uds-tokenizer-service-test: uds-tokenizer-install-deps ## Run UDS tokenizer inte
 	@$(UDS_TOKENIZER_VENV_BIN)/python -m pytest \
 		$(UDS_TOKENIZER_DIR)/tests/test_integration.py \
 		$(UDS_TOKENIZER_DIR)/tests/test_renderer.py \
+		$(UDS_TOKENIZER_DIR)/tests/test_renderer_cache.py \
 		-v --timeout=60
 
 .PHONY: run
