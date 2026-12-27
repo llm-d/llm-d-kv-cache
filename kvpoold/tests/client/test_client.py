@@ -276,7 +276,7 @@ def test_a_key_is_asked_about_once_however_many_times_it_is_looked_up(server, sc
     assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
     for _ in range(5):
         assert scheduler.lookup("req-1", KEY_A) == "hit_pending"
-    scheduler.end_step()
+    scheduler.end_step([])
     assert scheduler.lookup("req-1", KEY_A) == "hit_pending"
     assert len(server.sent(Lookup)) == 1
 
@@ -324,9 +324,9 @@ def test_lookups_that_detach_together_miss(server, make_client, reply):
 
 def test_lookups_release_nothing(server, scheduler):
     scheduler.lookup("req-1", KEY_A)
-    scheduler.end_step()
+    scheduler.end_step([])
     settle(scheduler, "req-1", KEY_A)
-    scheduler.end_step()
+    scheduler.end_step([])
     scheduler.request_finished("req-1")
     server.of_type(RequestFinished)  # sent after any Release, on the same socket
     assert server.sent(Release) == []
@@ -379,7 +379,7 @@ def test_a_commit_the_server_does_not_pin_is_refused_on_the_next_commit(server, 
     with pytest.raises(AssertionError, match="no pinned commit"):
         scheduler.prepare_load("req-1", [KEY_A], [None])
     # The server pinned nothing, so nothing is released.
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     scheduler.request_finished("req-1")
     server.of_type(RequestFinished)
     assert server.sent(Release) == []
@@ -461,21 +461,21 @@ def test_a_load_of_a_key_the_request_did_not_commit_is_a_bug(server, scheduler):
         scheduler.prepare_load("req-1", [KEY_B], [None])
 
 
-def test_a_load_raises_when_the_client_has_detached(server, scheduler):
+def test_a_load_after_a_detach_has_no_chunk_ids_and_tells_the_server_nothing(server, scheduler):
     pin(scheduler, "req-1", [KEY_A])
-    server.handler = lambda m: UnknownClient(call_id=m.call_id)
-    assert scheduler.prepare_store("req-1", [KEY_B], [None], [0], "on_compute") is None  # the server lost the engine
+    server.handler = lambda m: UnknownClient(call_id=m.call_id)  # the server restarted
+    assert scheduler.prepare_store("req-1", [KEY_B], [None], [0], "on_compute") is None
     assert not scheduler.attached
-    # Matched on the call it names, not the wording, which is prose.
-    with pytest.raises(RuntimeError, match="prepare_load"):
-        scheduler.prepare_load("req-1", [KEY_A], [None])
+
+    assert scheduler.prepare_load("req-1", [KEY_A], [None]) is None
+    assert server.sent(PrepareLoad) == []
 
 
 def test_the_end_of_the_step_releases_what_its_load_did_not_take(server, scheduler):
     pin(scheduler, "req-1", [KEY_A, KEY_B])
     [commit] = server.sent(CommitHits)
     scheduler.prepare_load("req-1", [KEY_B], [None])
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     [release] = server.of_type(Release)
     assert release.call_id == commit.call_id
 
@@ -483,7 +483,7 @@ def test_the_end_of_the_step_releases_what_its_load_did_not_take(server, schedul
 def test_a_load_that_takes_every_key_releases_nothing(server, scheduler):
     pin(scheduler, "req-1", [KEY_A])
     scheduler.prepare_load("req-1", [KEY_A], [None])
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     scheduler.complete_transfers([("req-1", CompletedTransfer(keys=[KEY_A], store=False, success=True))])
     server.of_type(CompleteTransfers)  # sent after any Release, on the same socket
     assert server.sent(Release) == []
@@ -495,7 +495,7 @@ def test_a_loads_completion_names_the_commit_it_loaded_from(server, scheduler):
     pin(scheduler, "req-1", [KEY_A])
     [commit] = server.sent(CommitHits)
     scheduler.prepare_load("req-1", [KEY_A], [None])
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     scheduler.complete_transfers([("req-1", CompletedTransfer(keys=[KEY_A], store=False, success=True))])
     [notice] = server.of_type(CompleteTransfers)
     assert [transfer.call_id for transfer in notice.transfers] == [commit.call_id]
@@ -510,15 +510,28 @@ def test_a_stores_completion_names_the_store_that_reserved_its_chunks(server, sc
     assert [transfer.call_id for transfer in notice.transfers] == [reserved.call_id]
 
 
-def test_a_pinned_commit_not_loaded_yet_outlives_its_step(server, scheduler):
-    # vLLM may load in a later step, as with a deferred async load.
+def test_a_pinned_commit_not_loaded_yet_outlives_its_step_while_its_request_is_live(server, scheduler):
+    # vLLM may load in a later step, as with a deferred async load, and names the
+    # request whose plan stays live.
     pin(scheduler, "req-1", [KEY_A])
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     settle(scheduler, "req-1", KEY_A)
     assert scheduler.lookup("req-1", KEY_A) == "hit"
     assert scheduler.prepare_load("req-1", [KEY_A], [None]) == [0]
     assert server.sent(Release) == []
     assert len(server.sent(CommitHits)) == 1
+
+
+def test_the_end_of_the_step_releases_a_commit_of_a_request_that_is_not_live(server, scheduler):
+    pin(scheduler, "req-1", [KEY_A])
+    [commit] = server.sent(CommitHits)
+    # vLLM will not load it, so the pins it holds are released: no engine on the
+    # node can evict those chunks until then. The key is readable again, and the
+    # request would have to commit to it anew to load it.
+    scheduler.end_step([])
+    [release] = server.of_type(Release)
+    assert release.call_id == commit.call_id
+    assert settle(scheduler, "req-1", KEY_A) == "hit_pending"
 
 
 # --- Stores -----------------------------------------------------------------------
@@ -537,6 +550,20 @@ def test_a_store_without_space_is_skipped(server, scheduler):
     assert scheduler.attached
 
 
+def test_a_store_that_times_out_releases_its_call_before_detaching(server, make_client):
+    # The server may have reserved chunks for the store all the same, and it holds
+    # them under the call's id: the release frees them.
+    client = make_client(call_timeout_ms=20)
+    assert client.attach(rank=None) == REGION
+    server.handler = lambda m: None if isinstance(m, PrepareStore) else serve_everything(m)
+
+    assert client.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
+    assert not client.attached
+    [store] = server.of_type(PrepareStore)
+    [release] = server.of_type(Release)
+    assert release.call_id == store.call_id
+
+
 def test_a_detached_client_skips_every_store(server, make_client):
     client = make_client()
     assert client.prepare_store("req-1", [KEY_A], [16], [0], "on_compute") is None
@@ -551,7 +578,7 @@ def chunk(n: int, group: int = 0) -> OffloadKey:
 
 def roundtrip(client: KVPooldClient) -> None:
     """Return once the server has answered everything the client sent before."""
-    assert client._session.call(Lookup, timeout_ms=2000, req_id="barrier", key=KEY_A) is not None
+    assert client._session.call(Lookup, timeout_ms=2000, req_id="barrier", key=KEY_A)[1] is not None
 
 
 def store_spec(stored: int, retried: int = 0):
@@ -595,7 +622,7 @@ def test_an_offer_before_the_reply_arrives_is_answered_retry_again_and_sends_not
     assert server.sent(Release) == []
 
 
-def test_later_chunks_of_the_offer_are_retried_after_the_replys_keys_to_retry(server, scheduler):
+def test_later_chunks_of_the_offer_are_retried_after_the_reply_names_keys_to_retry(server, scheduler):
     server.handler = store_spec(stored=1, retried=1)
     scheduler.prepare_store("req-1", [chunk(1), chunk(2)], [16, 32], [0, 0], "on_compute", deferrable=True)
     roundtrip(scheduler)
@@ -734,6 +761,34 @@ def test_no_transfers_send_no_notice(server, scheduler):
 # --- Detaching -------------------------------------------------------------------
 
 
+def test_a_submission_whose_deadline_passed_is_reported_to_take_replies(server, make_client):
+    """``take_replies`` is the only place a submission is given up on: a ``call`` that
+    times out past a submission's deadline leaves it for ``take_replies`` to settle
+    as None."""
+    client = make_client(submit_timeout_ms=20)
+    assert client.attach(rank=None) == REGION
+    server.handler = lambda m: None
+    assert client.lookup("req-1", KEY_A) == "retry"
+    lookup = server.of_type(Lookup)[0]
+    # A call that times out after the lookup's deadline: nothing gives the lookup up
+    # in passing, so take_replies still reports it.
+    assert client._session.call(Lookup, timeout_ms=100, req_id="barrier", key=KEY_B)[1] is None
+    assert client._session.take_replies() == {lookup.call_id: None}
+
+
+def test_a_submission_is_given_up_on_within_its_own_timeout(server, make_client):
+    """Submissions are given up on in submit order, each once its own deadline passes:
+    a shorter timeout submitted first is settled while a later, longer one waits."""
+    client = make_client()
+    assert client.attach(rank=None) == REGION
+    server.handler = lambda m: None
+    short = client._session.submit(Lookup, timeout_ms=20, req_id="short", key=KEY_A)
+    long = client._session.submit(Lookup, timeout_ms=5000, req_id="long", key=KEY_B)
+    time.sleep(0.1)  # past the short deadline only
+    assert client._session.take_replies() == {short: None}
+    assert long not in client._session.take_replies()
+
+
 @pytest.mark.parametrize(
     "answer, submit_timeout_ms",
     [
@@ -747,7 +802,7 @@ def test_a_server_that_lost_the_engine_detaches_the_client(server, make_client, 
     assert client.attach(rank=None) == REGION
     server.handler = answer
     client.lookup("req-1", KEY_A)
-    client.end_step()
+    client.end_step(["req-1"])
     server.of_type(Lookup)  # the request has gone out
     # The answer is read by a later lookup, of the key or of another.
     assert settle(client, "req-1", KEY_A) == "miss"
@@ -766,7 +821,7 @@ def test_a_client_whose_server_is_gone_misses_and_skips_stores_without_waiting(s
 def test_a_detached_client_stays_detached_when_the_server_is_back(server, scheduler):
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
     scheduler.lookup("req-1", KEY_A)
-    scheduler.end_step()
+    scheduler.end_step(["req-1"])
     assert settle(scheduler, "req-1", KEY_A) == "miss"
     server.handler = serve_everything
     assert not scheduler.attached
@@ -780,7 +835,7 @@ def test_a_detached_client_drops_its_commits_without_releasing_them(server, sche
     pin(scheduler, "req-1", [KEY_A])
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
     scheduler.lookup("req-2", KEY_B)
-    scheduler.end_step()
+    scheduler.end_step(["req-1", "req-2"])
     assert settle(scheduler, "req-2", KEY_B) == "miss"
     assert not scheduler.attached
     scheduler.request_finished("req-1")
@@ -810,7 +865,7 @@ def test_closing_a_detached_scheduler_still_sends_leave(server, make_client, ans
     assert client.attach(rank=None) == REGION
     server.handler = answer
     client.lookup("req-1", KEY_A)
-    client.end_step()
+    client.end_step(["req-1"])
     server.of_type(Lookup)  # the request has gone out
     settle(client, "req-1", KEY_A)
     assert not client.attached
@@ -950,3 +1005,18 @@ def test_a_reclaim_of_a_store_already_handed_to_the_engine_is_not_released(serve
         if server.sent(Release):
             break
     assert [r.call_id for r in server.sent(Release)] == [sent.call_id]
+
+
+def test_a_probe_during_a_store_that_waits_for_its_reply_is_discarded(server, scheduler):
+    """The server probes on its own schedule, so a probe can come ahead of the
+    reply a blocking call waits for. It has no call id; the call takes the reply."""
+
+    def probe_then_answer(message: Request) -> FromServer:
+        if isinstance(message, PrepareStore):
+            server.start(Probe())
+        return serve_everything(message)
+
+    server.handler = probe_then_answer
+    plan = scheduler.prepare_store("req-1", [KEY_A], [0], [0], "on_handoff", deferrable=False)
+    assert plan is not None and plan.keys_to_store == [KEY_A]
+    assert scheduler.attached

@@ -12,6 +12,8 @@ __pycache__
 tests
 docs
 deploy
+# The vLLM commit the build installs.
+!deploy/vllm.env
 Makefile
 Dockerfile
 .dockerignore

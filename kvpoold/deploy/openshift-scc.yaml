@@ -1,12 +1,10 @@
 # OpenShift: the permission that lets kvpoold and the engines run.
 #
-# This file is OpenShift only. On every cluster, apply the ServiceAccount in
-# service-account.yaml first, since both pods name it:
+# This file is OpenShift only, and kustomization.yaml does not list it. Apply
+# it first, then the rest of the directory:
 #
-#   oc apply -f kvpoold/deploy/service-account.yaml
 #   oc apply -f kvpoold/deploy/openshift-scc.yaml   # OpenShift only
-#   oc apply -f kvpoold/deploy/daemonset.yaml
-#   oc apply -f kvpoold/deploy/engine-example.yaml
+#   oc apply -k kvpoold/deploy/
 #
 # Two things in the SCC are required, and no built-in SCC allows both:
 #

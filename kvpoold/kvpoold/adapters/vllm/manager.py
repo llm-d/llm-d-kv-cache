@@ -45,6 +45,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingInfo
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
+from kvpoold.adapters.vllm.spec import DetachedLoadSpec
 from kvpoold.api.v1 import CompletedTransfer
 from kvpoold.api.v1 import StoreTrigger as APIStoreTrigger
 
@@ -93,18 +94,26 @@ class KVPooldOffloadingManager(OffloadingManager):
         return dict.fromkeys(keys, CacheHitSource.HOST)
 
     def prepare_load(self, keys: Collection[OffloadKey], req_context: ReqContext) -> LoadStoreSpec:
-        # vLLM cannot fail a load here, so the client raises when it is detached
-        # from the server.
         keys = list(keys)
         positions = [req_context.get_offload_key_position(key) for key in keys]
-        return CPULoadStoreSpec(self.client.prepare_load(req_context.req_id, keys, positions))
+        chunk_ids = self.client.prepare_load(req_context.req_id, keys, positions)
+        if chunk_ids is None:
+            # Detached from the server since the commit, so the chunks may hold
+            # other KV by now. vLLM cannot fail a load here, so the workers fail
+            # it, and vLLM applies its kv_load_failure_policy to the request.
+            return DetachedLoadSpec()
+        return CPULoadStoreSpec(chunk_ids)
 
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         # The last manager call of schedule(). A preempted request's chunks are
         # computed again before they are loaded or offered again, so what the
         # server holds for it is freed rather than held until then.
         self.client.release_preempted(context.preempted_req_ids)
-        self.client.end_step()
+        # vLLM names the requests whose commit stays live: those it scheduled, and
+        # those whose load it accepted but deferred. A commit of any other request
+        # would hold the pool's chunks that no engine can evict, for a load that
+        # will not come.
+        self.client.end_step(context.live_plan_req_ids)
         # The pool has no work of its own that needs the engine to keep stepping.
         return False
 

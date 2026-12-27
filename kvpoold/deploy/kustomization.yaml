@@ -1,0 +1,22 @@
+# The ServiceAccount, the DaemonSet and the example engine, with the vLLM commit
+# from vllm.env:
+#
+#   oc apply -k kvpoold/deploy/
+#
+# openshift-scc.yaml is not listed: it is OpenShift only and needs
+# cluster-admin, so it is applied on its own first (docs/deployment.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - service-account.yaml
+  - daemonset.yaml
+  - engine-example.yaml
+
+# The ConfigMap engine-example.yaml loads with envFrom. Its name gets a hash of
+# its contents, which kustomize writes into the Deployment too, so a new commit
+# in vllm.env rolls the engine.
+configMapGenerator:
+  - name: vllm-version
+    envs:
+      - vllm.env

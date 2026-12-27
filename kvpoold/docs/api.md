@@ -10,6 +10,7 @@ Every message is a tagged msgspec struct encoded as an array whose first element
 
 - **Requests** get exactly one reply, which repeats the request's `call_id`. The engine may have several requests outstanding, and it ignores a reply it no longer waits for: one that arrives after its deadline, or one to a call it released.
 - **Notices** get no reply.
+- **Server messages** are sent by the server unprompted, and get no reply: `Reclaim` and `Probe` (see "From the server").
 
 An `OffloadKey` is vLLM's: the block hash followed by the KV cache group index, as bytes.
 
@@ -17,7 +18,7 @@ An `OffloadKey` is vLLM's: the block hash followed by the KV cache group index, 
 
 | Message | Fields | Reply |
 |---|---|---|
-| `Attach` | `version`, `client_id` (vLLM's engine id), `rank` (the GPU worker's rank; None on the engine's request connection), `kv_bytes_per_chunk` (the bytes of one chunk for the whole engine) | `AttachOk(region)` |
+| `Attach` | `version`, `client_id` (vLLM's engine id), `rank` (the GPU worker's rank; None on the engine's request connection), `kv_bytes_per_chunk` (the bytes of one chunk for the whole engine), `session_id` (a random id per client, which is also its connection's ZMQ routing id, so the server knows the session across a reconnect) | `AttachOk(region)` |
 | `Lookup` | `req_id`, `key` | `LookupOk(result)`: `miss`, `hit` or `hit_pending`. It pins nothing. |
 | `CommitHits` | `req_id`, `keys` (every key the request's load will read) | `Committed(chunk_ids)` when every key is readable: each is pinned for the engine under the `CommitHits`'s `call_id`, the chunk ids are in the order of `keys`, and no access is recorded yet. `NotCommitted` when one is not, for example because it was evicted since its lookup: nothing is pinned, and the engine computes the tokens instead. |
 | `PrepareStore` | `req_id`, `keys`, `positions`, `trigger` (vLLM's `StoreTrigger`: `on_compute` for computed chunks, `on_handoff` for a state block about to be reused), `drain` (the store continues a finished request's tail) | `StoreSpec(keys_to_store, chunk_ids, keys_to_retry)`: the keys to store and their chunk ids, in order, and the keys to offer again in a later step; or `NoSpace` when the pool cannot evict enough. The keys to store are reserved for the engine under the `PrepareStore`'s `call_id` until their entry in `CompleteTransfers` or a `Release` of that call, and their store completes under the `trigger` they were reserved with. A drain does not evict the request's own chunks to make room. |
@@ -37,11 +38,20 @@ A message that does not decode is dropped, and so is a notice from a connection 
 
 | Message | Fields | Effect |
 |---|---|---|
-| `CompleteTransfers` | `transfers`: `(keys, store, success)` per job, in the order the GPU workers reported them | The finished jobs. A load's pins are released, whether it succeeded or not. A store's chunks become readable on success and are dropped on failure; keys not handed to this engine are ignored. |
+| `CompleteTransfers` | `transfers`: `(keys, store, success, call_id)` per job, in the order the GPU workers reported them. `call_id` is the `CommitHits` a load came from, or the `PrepareStore` that reserved a store's chunks; None if the engine does not know the call. | The finished jobs. The server completes only what the named call holds, so a late completion never touches another call on the same keys. A load's pins are released, whether it succeeded or not. A store's chunks become readable on success and are dropped on failure; keys not handed to this engine under that call are ignored. |
 | `PrepareLoad` | `req_id`, `keys`, `positions`, `commit_call_id` (the `CommitHits` it loads from) | vLLM's `prepare_load`: the request loads these keys from its commit. The load reads the chunk ids `Committed` returned, whose pins keep those chunks, so nothing comes back. The commit's pins on these keys pass to the load, until its entry in `CompleteTransfers`. The server records the load as a use of the keys: the cache policy's access and the peers' demand. A load naming a key more times than the commit still pins it changes nothing, and the server logs a warning. |
 | `RequestFinished` | `req_id` | vLLM's `on_request_finished`: the cache policy applies the request's accesses. |
 | `Release` | `call_id`: a `CommitHits`'s or a `PrepareStore`'s `call_id` | Free what the server holds for that call: a commit's pins that no `PrepareLoad` passed to a load, or the chunks a store reserved that were not copied into, whose writes fail. The engine's other calls keep theirs, even on the same keys. It may be sent before the reply arrives; a call the server holds nothing for is ignored. |
 | `Leave` | | The engine is stopping and its copies have finished. Its requests finish, its pins are released, its writes fail, and the server forgets it. |
+
+## From the server
+
+| Message | Fields | Engine's answer |
+|---|---|---|
+| `Reclaim` | `call_id`: a `CommitHits`'s or a `PrepareStore`'s | Sent when the call's lease (`--lease-seconds`) ends. The engine sends `Release` for the call if it has not handed the call's chunk ids to vLLM yet, or does not know the call. If vLLM is loading from the commit or copying into the store, it sends nothing, and the transfer's entry in `CompleteTransfers` frees the chunks. What is not released is freed `--transfer-timeout-seconds` after the `Reclaim`. |
+| `Probe` | | Sent to every attached request connection at each sweep, once a second at most. The engine discards it. The server detaches an engine whose connection is gone for three probes in a row. |
+
+`Reclaim` repeats the `call_id` of an earlier request, but it is not a reply to it: the engine sets it aside, and never takes it as that request's reply.
 
 ## Attach
 

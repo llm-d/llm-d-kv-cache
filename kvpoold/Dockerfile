@@ -17,8 +17,9 @@
 #
 #   cd kvpoold && make docker-build    # ghcr.io/llm-d/kvpoold:<version>
 #
-# The version is the one deploy/daemonset.yaml names, which ci-release.yaml
-# publishes from a git tag; see docs/deployment.md, Images.
+# The version is the one deploy/daemonset.yaml names, which
+# ci-release-kvpoold.yaml publishes from a git tag; see docs/deployment.md,
+# Images.
 #
 # The server owns the pool's records and creates the region's files; it never
 # copies KV data and never touches the GPU, so torch is the CPU build here and
@@ -29,11 +30,6 @@
 # imports. Installing vLLM with --no-deps and adding back only what the server
 # uses would drop them, at the cost of resolving those dependencies by hand on
 # every vLLM bump, so this image carries them.
-
-# The vLLM a build is pinned to (docs/upstream-versions.md). Server and engines
-# on a node must run the same vLLM, so pin the engines' image to this commit too.
-# No release has it, so it comes from that commit's wheel index.
-ARG VLLM_COMMIT=cf0b43a3c2d5a4602d8c89bc8e4fd12e21526a1c
 
 # The server only imports vLLM's CPU offloading code, so torch is CPU-only
 # here: a CUDA torch would add its own GPU libraries for a process that never
@@ -51,7 +47,6 @@ ARG UV_VERSION=0.9.1
 FROM python:${PYTHON_VERSION}-slim AS builder
 
 # Re-declare after FROM so the ARGs are visible in the RUNs below.
-ARG VLLM_COMMIT
 ARG TORCH_BACKEND
 ARG UV_VERSION
 
@@ -62,18 +57,23 @@ RUN apt-get update && \
 RUN curl -LsSf https://astral.sh/uv/${UV_VERSION}/install.sh | sh && \
     ln -s /root/.local/bin/uv /usr/local/bin/uv
 
+# The vLLM commit kvpoold runs (docs/upstream-versions.md), from the file the
+# engines' manifests read too, so server and engines run the same vLLM. No
+# release has it, so it comes from that commit's wheel index.
+COPY deploy/vllm.env /etc/kvpoold/vllm.env
+
 # vLLM first: it is the largest layer and changes only when the commit does.
 # --torch-backend picks the CPU torch build; the rest of vLLM's dependency tree
 # is resolved as usual, GPU-only packages included (see the note at the top).
 RUN --mount=type=cache,target=/root/.cache/uv \
+    . /etc/kvpoold/vllm.env && test -n "${VLLM_COMMIT}" && \
     uv pip install --system --torch-backend="${TORCH_BACKEND}" vllm \
         --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}"
 
 # The wheel carries the commit as a local version segment. Fail the build if
-# another index won the resolution, rather than ship a server on the wrong
-# vLLM: nothing checks server and engine agree.
-RUN python -c "import vllm; \
-    want = '${VLLM_COMMIT}'[:9]; \
+# another index won the resolution, rather than ship a server on the wrong vLLM.
+RUN . /etc/kvpoold/vllm.env && python -c "import vllm; \
+    want = 'g' + '${VLLM_COMMIT}'[:9]; \
     assert want in vllm.__version__, \
         f'vLLM {vllm.__version__} is not pinned commit {want}'; \
     print('vLLM', vllm.__version__)"
@@ -87,6 +87,7 @@ COPY kvpoold/ ./kvpoold/
 
 # No --upgrade: vLLM is already at the pinned version and stays there.
 RUN --mount=type=cache,target=/root/.cache/uv \
+    . /etc/kvpoold/vllm.env && \
     uv pip install --system . --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}"
 
 

@@ -14,6 +14,8 @@
 
 """A pool server serving in a thread, and specs aimed at it."""
 
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches, CanonicalKVCacheTensor
@@ -24,6 +26,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 
 from kvpoold.adapters.vllm.manager import KVPooldOffloadingManager
 from kvpoold.adapters.vllm.spec import KVPooldOffloadingSpec
@@ -89,6 +92,12 @@ def kv_caches(page_size_bytes: int = KV_BYTES_PER_BLOCK) -> CanonicalKVCaches:
     )
 
 
+@pytest.fixture(autouse=True)
+def mock_device_runtime(monkeypatch):
+    """Mock vLLM's device runtime, as vLLM's own tests do, so the tests need no accelerator."""
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.spec.get_device_runtime", lambda: MagicMock(spec=DeviceRuntime))
+
+
 @pytest.fixture
 def running_tier(tmp_path):
     """A pool server with a pool of ``POOL_CHUNKS`` chunks, serving in a thread."""
@@ -122,7 +131,7 @@ def read_stats(running_tier):
 def barrier(manager: KVPooldOffloadingManager) -> None:
     """Return once the server has handled everything the manager sent before: a
     request on the manager's socket, and its reply. A lookup reads and pins nothing."""
-    assert manager.client._session.call(Lookup, timeout_ms=5000, req_id="barrier", key=BARRIER_KEY) is not None
+    assert manager.client._session.call(Lookup, timeout_ms=5000, req_id="barrier", key=BARRIER_KEY)[1] is not None
 
 
 @pytest.fixture
