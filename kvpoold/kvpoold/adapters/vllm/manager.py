@@ -100,7 +100,8 @@ class KVPooldOffloadingManager(OffloadingManager):
         if chunk_ids is None:
             # Detached from the server since the commit, so the chunks may hold
             # other KV by now. vLLM cannot fail a load here, so the workers fail
-            # it, and vLLM applies its kv_load_failure_policy to the request.
+            # it, and vLLM applies its kv_load_failure_policy to the request. A
+            # sync load cannot fail that way: vLLM's worker raises instead.
             return DetachedLoadSpec()
         return CPULoadStoreSpec(chunk_ids)
 
