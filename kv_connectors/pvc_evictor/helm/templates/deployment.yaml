@@ -67,6 +67,8 @@ spec:
           value: {{ .Values.config.deletionBatchSize | quote }}
         - name: FILE_ACCESS_TIME_THRESHOLD_MINUTES
           value: {{ .Values.config.fileAccessTimeThresholdMinutes | quote }}
+        - name: DELETER_STALL_TIMEOUT_SECONDS
+          value: {{ .Values.config.deleterStallTimeoutSeconds | quote }}
 
         # Empty Directory Cleanup
         - name: ENABLE_DIR_CLEANUP

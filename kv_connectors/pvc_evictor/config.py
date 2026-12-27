@@ -20,6 +20,7 @@ DEFAULT_HEX_BUCKET_LEN = 3
 DEFAULT_STORAGE_EVENTS_ENDPOINT = ""
 DEFAULT_ENABLE_DIR_CLEANUP = True
 DEFAULT_DIR_CLEANUP_TTL_SECONDS = 120.0
+DEFAULT_DELETER_STALL_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass
@@ -45,6 +46,8 @@ class Config:
     # Skip queueing empty dirs modified within this window, to avoid racing a writer
     # that just created a bucket and is about to populate it (default: 120s)
     dir_cleanup_ttl_seconds: float = DEFAULT_DIR_CLEANUP_TTL_SECONDS
+    # Replace the deleter once when one stat or unlink runs longer than this; 0 disables (default: 300s)
+    deleter_stall_timeout_seconds: float = DEFAULT_DELETER_STALL_TIMEOUT_SECONDS
     # log_file_path: Optional file logging for persistent log storage and debugging
     log_file_path: str | None = None  # Optional file path to write logs to (default: None, stdout only)
     storage_events_endpoint: str = ""  # Storage events publisher endpoint
@@ -67,6 +70,7 @@ class Config:
             "storage_events_endpoint": self.storage_events_endpoint,
             "enable_dir_cleanup": self.enable_dir_cleanup,
             "dir_cleanup_ttl_seconds": self.dir_cleanup_ttl_seconds,
+            "deleter_stall_timeout_seconds": self.deleter_stall_timeout_seconds,
         }
 
     @classmethod
@@ -95,4 +99,7 @@ class Config:
             storage_events_endpoint=os.getenv("STORAGE_EVENTS_ENDPOINT", str(DEFAULT_STORAGE_EVENTS_ENDPOINT)),
             enable_dir_cleanup=os.getenv("ENABLE_DIR_CLEANUP", str(DEFAULT_ENABLE_DIR_CLEANUP)).lower() == "true",
             dir_cleanup_ttl_seconds=float(os.getenv("DIR_CLEANUP_TTL_SECONDS", str(DEFAULT_DIR_CLEANUP_TTL_SECONDS))),
+            deleter_stall_timeout_seconds=float(
+                os.getenv("DELETER_STALL_TIMEOUT_SECONDS", str(DEFAULT_DELETER_STALL_TIMEOUT_SECONDS))
+            ),
         )
