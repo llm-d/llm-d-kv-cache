@@ -968,6 +968,20 @@ def test_a_reclaim_of_a_commit_the_engine_never_loaded_is_released(server, sched
     assert server.sent(Release) == [released[0]], "and it is not released a second time"
 
 
+def test_a_reclaim_of_a_call_the_client_does_not_know_is_released(server, scheduler):
+    """A call the client gave up on, or never made: the server holds something the
+    client can no longer name, so the client releases it."""
+    scheduler.lookup("r1", KEY_A)  # the client has sent something, so the server can reach it
+    server.start(Reclaim(call_id=999_999))
+    for _ in range(200):
+        scheduler.lookup("r2", KEY_B)
+        released = server.sent(Release)
+        if released:
+            break
+    assert [r.call_id for r in released] == [999_999]
+    assert scheduler.attached
+
+
 def test_a_reclaim_of_a_commit_the_engine_is_loading_is_left_alone(server, scheduler):
     """A commit the engine already handed to a copy keeps its pins: the copy reads
     the chunk, and its completion frees them."""

@@ -6,6 +6,13 @@
 
 Each engine process has a ZMQ DEALER connected to the server's ROUTER. A message is an empty delimiter frame and one msgpack payload; any other framing is dropped.
 
+Both sides set ZMTP heartbeats, so a connection to a peer that stops answering is dropped even when no close arrives, as after a host crash or a network partition:
+
+- `HEARTBEAT_IVL_MS` (2000): how often each side sends a heartbeat on an idle connection.
+- `HEARTBEAT_TIMEOUT_MS` (4000): how long a side waits for an answer before it drops the connection.
+
+The engine's DEALER uses its session id as its ZMQ routing id. An engine whose connection to the server drops detaches for good.
+
 Every message is a tagged msgspec struct encoded as an array whose first element is the tag, the class name. Requests and replies then carry `call_id`, and every message carries its fields in the order of the tables below. A decoder ignores elements past a message's last field. The server decodes only `ToServer` and the engine only `FromServer`.
 
 - **Requests** get exactly one reply, which repeats the request's `call_id`. The engine may have several requests outstanding, and it ignores a reply it no longer waits for: one that arrives after its deadline, or one to a call it released.
@@ -31,6 +38,7 @@ A request can instead be answered with:
 
 - `Refused(reason)`, for a request whose handling raises. `Attach` is refused as described below.
 - `UnknownClient`, for any request but `Attach` from a connection that is not an attached engine request connection: a GPU worker's connection after its `Attach`, the engine's request connection after `Leave`, or one after another connection attached with its `client_id`.
+- `Draining`, for any request but `Attach` that reaches the server after it was told to stop. The server applies the notices already queued and answers the queued requests `Draining`, then exits. The engine detaches on `Draining`, whatever call id it names.
 
 A message that does not decode is dropped, and so is a notice from a connection that is not an attached engine request connection.
 
