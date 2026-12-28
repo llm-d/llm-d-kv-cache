@@ -304,7 +304,7 @@ class KVPooldClient:
         try:
             result = self._lookup_result(req_id, key)
         except _NotSent:
-            self._detach()
+            self._detach("a Lookup could not be sent")
             return "miss"
         commit = self._commits.get(req_id)
         if result == "hit" and not (commit and commit.has_pinned(key)):
@@ -362,7 +362,7 @@ class KVPooldClient:
         try:
             submission = self._submit(CommitHits, req_id=req_id, keys=keys)
         except _NotSent:
-            self._detach()
+            self._detach("a CommitHits could not be sent")
             return False
         # Released only after the new commit is sent, so the server pins a key in
         # both before it releases it.
@@ -487,7 +487,7 @@ class KVPooldClient:
                 PrepareStore, req_id=req_id, keys=keys, positions=positions, trigger=trigger, drain=drain
             )
         except _NotSent:
-            self._detach()
+            self._detach("a PrepareStore could not be sent")
             return None
         self._stores[req_id] = _Store(submission=submission, candidates=candidates)
         self._requests_by_call[submission.call_id] = req_id
@@ -510,10 +510,10 @@ class KVPooldClient:
             # The server may have reserved chunks for the store all the same: it
             # records them under the call's id, so release them before detaching.
             self._release(call_id, reply)
-            self._detach()
+            self._detach(f"no reply to the PrepareStore of call {call_id} within {self._call_timeout_ms} ms")
             return None
         if isinstance(reply, UnknownClient | Draining):
-            self._detach()
+            self._detach(f"the server answered a PrepareStore with {type(reply).__name__}")
             return None
         if isinstance(reply, StoreSpec):
             # A plan that stores nothing is never completed, so it is not kept.
@@ -600,7 +600,7 @@ class KVPooldClient:
         """Apply the replies that arrived, and return whether the client is attached.
         A lost connection detaches it: the server is gone, and so are its records."""
         if self._attached and self._session.lost():
-            self._detach()
+            self._detach("the connection to the server dropped")
         if self._attached:
             self._collect()
             self._answer_reclaims()
@@ -653,7 +653,9 @@ class KVPooldClient:
         for call_id, reply in self._session.take_replies().items():
             submission = self._submissions.pop(call_id, None)
             if reply is None or isinstance(reply, UnknownClient | Draining):
-                self._detach()
+                what = "no reply" if reply is None else type(reply).__name__
+                known = "" if submission is not None else ", which nothing waited on any more"
+                self._detach(f"{what} to call {call_id}{known}")
                 return
             if submission is not None:
                 submission.reply = reply
@@ -691,9 +693,9 @@ class KVPooldClient:
         if reply is None or isinstance(reply, Committed | StoreSpec):
             self._session.notify(Release(call_id=call_id))
 
-    def _detach(self) -> None:
-        """Detach for good, logging it once. Drops all state without releasing it:
-        ``Leave`` does that at close."""
+    def _detach(self, reason: str) -> None:
+        """Detach for good, logging it once with ``reason``. Drops all state without
+        releasing it: ``Leave`` does that at close."""
         self._submissions.clear()
         self._lookups.clear()
         self._commits.clear()
@@ -702,10 +704,7 @@ class KVPooldClient:
         self._hands_out.clear()
         self._loading.clear()
         if self._attached:
-            logger.warning(
-                "Serving without the shared CPU pool: the pool server did not answer, does not know this "
-                "engine, or is gone"
-            )
+            logger.warning("Serving without the shared CPU pool: %s", reason)
         self._attached = False
 
 

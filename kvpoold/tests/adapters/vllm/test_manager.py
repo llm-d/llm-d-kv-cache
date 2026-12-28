@@ -390,7 +390,7 @@ def test_a_load_after_a_detach_is_failed_by_the_workers(engine, read_stats):
     store(manager, [0])
     request = ReqContext(req_id="load")
     assert commit(manager, [key(0)], request) is not None
-    manager.client._detach()  # as on a timeout or UnknownClient
+    manager.client._detach("a test detached it")  # as on a timeout or UnknownClient
 
     assert isinstance(manager.prepare_load([key(0)], request), DetachedLoadSpec)
 
