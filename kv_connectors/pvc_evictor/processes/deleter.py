@@ -172,16 +172,24 @@ def send_unsent_removals(publisher: Any, logger: logging.Logger, op_watch: OpWat
             continue
         unsent = _unsent_removals[base_dir_path]
         batch = list(islice(unsent, UNSENT_REMOVALS_BATCH))
+        gone, unknown = [], []
         for path in batch:
             del unsent[path]
+            # A block may have been stored again since. Its removal must not follow the new BlockStored event.
+            try:
+                watched(op_watch, path, os.stat)
+            except (FileNotFoundError, NotADirectoryError):
+                gone.append(path)
+            except OSError:
+                unknown.append(path)
+        unsent.update(dict.fromkeys(unknown))  # checked again in a later pass
         if not unsent:
             del _unsent_removals[base_dir_path]
             _unsent_logged_at.pop(base_dir_path, None)
-        # A block may have been stored again since. Its removal must not follow the new BlockStored event.
-        gone = [path for path in batch if not watched(op_watch, path, os.path.exists)]
         if gone:
             _publish_removed(publisher, model, gone, logger)
-        logger.info("Sent %d late BlockRemoved events for %s, %d are left", len(gone), model, len(unsent))
+        if len(unknown) < len(batch):
+            logger.info("Sent %d late BlockRemoved events for %s, %d are left", len(gone), model, len(unsent))
 
 
 def delete_batch(
@@ -366,7 +374,7 @@ def deleter_process(
 
     try:
         while not shutdown_event.is_set():
-            if event_publisher is not None:
+            if event_publisher is not None and not current_batch:  # once per deletion batch
                 send_unsent_removals(event_publisher, logger, op_watch)
             # Only process when deletion is ON
             if deletion_event.is_set():

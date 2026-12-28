@@ -1,5 +1,6 @@
 """BlockRemoved events of blocks whose model name is not known yet when they are deleted."""
 
+import errno
 import json
 import logging
 import os
@@ -105,16 +106,51 @@ def test_the_oldest_events_are_dropped_and_the_rest_goes_out_in_batches(tmp_path
     assert publisher.calls == [(MODEL, [2, 3]), (MODEL, [4])]
 
 
-@pytest.mark.parametrize("deletion_stays_on", [True, False])
-def test_the_deleter_loop_sends_late_events(tmp_path, config, monkeypatch, deletion_stays_on):
-    deletion, shutdown, paths = threading.Event(), threading.Event(), queue.Queue()
-    publisher = Publisher(on_publish=shutdown.set)
+def test_late_events_wait_while_a_file_cannot_be_checked(tmp_path, config, monkeypatch):
+    publisher = Publisher()
+    _delete(tmp_path, publisher, 1, 2)
+    stored_again, stat = _store(tmp_path, 1), os.stat
+
+    def failing_stat(path, *args, **kwargs):
+        if path == stored_again:
+            raise OSError(errno.EIO, "Input/output error")
+        return stat(path, *args, **kwargs)
+
+    _name_model(config)
+    with monkeypatch.context() as unhealthy:
+        unhealthy.setattr(os, "stat", failing_stat)
+        deleter.send_unsent_removals(publisher, LOG)
+    assert publisher.calls == [(MODEL, [2])]
+    assert list(deleter._unsent_removals[str(config.parent)]) == [stored_again]
+
+    deleter.send_unsent_removals(publisher, LOG)
+    assert publisher.calls == [(MODEL, [2])]
+    assert not deleter._unsent_removals
+
+
+def _run_deleter(cache, monkeypatch, publisher, deletion, paths, shutdown, batch_size) -> None:
     backend = types.ModuleType("llmd_fs_backend.event_publisher")
     backend.StorageEventPublisher = lambda **_: publisher
     backend.StorageMedium = types.SimpleNamespace(SHARED_STORAGE="SHARED_STORAGE")
     monkeypatch.setitem(sys.modules, "llmd_fs_backend", types.ModuleType("llmd_fs_backend"))
     monkeypatch.setitem(sys.modules, "llmd_fs_backend.event_publisher", backend)
     monkeypatch.setattr(deleter, "setup_logging", lambda *_: None)
+    timeout = threading.Timer(10, shutdown.set)
+    timeout.start()
+    settings = {
+        "deletion_batch_size": batch_size,
+        "dry_run": False,
+        "file_access_time_threshold_minutes": 0.0,
+        "storage_events_endpoint": "tcp://*:5559",
+    }
+    deleter.deleter_process(1, cache, settings, deletion, paths, queue.Queue(), shutdown)
+    timeout.cancel()
+
+
+@pytest.mark.parametrize("deletion_stays_on", [True, False])
+def test_the_deleter_loop_sends_late_events(tmp_path, config, monkeypatch, deletion_stays_on):
+    deletion, shutdown, paths = threading.Event(), threading.Event(), queue.Queue()
+    publisher = Publisher(on_publish=shutdown.set)
     block = _store(tmp_path, 1)
     paths.put(block)
     deletion.set()
@@ -127,14 +163,18 @@ def test_the_deleter_loop_sends_late_events(tmp_path, config, monkeypatch, delet
         _name_model(config)
 
     threading.Thread(target=name_model_after_the_deletion, daemon=True).start()
-    timeout = threading.Timer(10, shutdown.set)
-    timeout.start()
-    settings = {
-        "deletion_batch_size": 1,
-        "dry_run": False,
-        "file_access_time_threshold_minutes": 0.0,
-        "storage_events_endpoint": "tcp://*:5559",
-    }
-    deleter.deleter_process(1, tmp_path, settings, deletion, paths, queue.Queue(), shutdown)
-    timeout.cancel()
+    _run_deleter(tmp_path, monkeypatch, publisher, deletion, paths, shutdown, batch_size=1)
     assert publisher.calls == [(MODEL, [1])]
+
+
+def test_late_events_are_sent_once_per_deletion_batch(tmp_path, config, monkeypatch):
+    deletion, shutdown, paths = threading.Event(), threading.Event(), queue.Queue()
+    deletion.set()
+    _name_model(config)
+    for block_hash in range(30):
+        paths.put(_store(tmp_path, block_hash))
+    publisher = Publisher(on_publish=lambda: len(publisher.calls) == 3 and shutdown.set())
+    passes = []
+    monkeypatch.setattr(deleter, "send_unsent_removals", lambda *_: passes.append(len(publisher.calls)))
+    _run_deleter(tmp_path, monkeypatch, publisher, deletion, paths, shutdown, batch_size=10)
+    assert passes == [0, 1, 2]
