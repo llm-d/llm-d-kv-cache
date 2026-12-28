@@ -76,10 +76,10 @@ spec:
         - name: vllm
           # A GPU image, unlike kvpoold's. vLLM publishes no image built from
           # the commit kvpoold runs, so this one only supplies the GPU stack:
-          # the pinned wheel below is installed over it with --no-deps, which
-          # works only where torch matches: the wheel's commit and this release
-          # both require torch 2.14.0. A release tag, since nightly tags are
-          # pruned. Choose another release whose torch is the wheel's.
+          # the pinned wheel below is installed over it, keeping the image's
+          # torch. That works only where torch matches: the wheel's commit and
+          # this release both require torch 2.14.0. A release tag, since nightly
+          # tags are pruned. Choose another release whose torch is the wheel's.
           image: docker.io/vllm/vllm-openai:v0.35.0
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-c"]
@@ -92,7 +92,11 @@ spec:
               set -euo pipefail
 
               # The vLLM the pool server runs, from the vllm-version ConfigMap.
-              pip install --no-deps --quiet \
+              # Its requirements are installed too, since they change between
+              # vLLM commits, but the image's torch stack is kept: the
+              # constraints pin it to the versions the image has.
+              pip freeze | grep -iE '^(torch|torchvision|torchaudio|triton)==' > /tmp/torch-stack.txt
+              pip install --quiet --constraint /tmp/torch-stack.txt \
                 "https://wheels.vllm.ai/${VLLM_COMMIT}/${VLLM_WHEEL}"
 
               # The kvpoold package, which registers KVPooldOffloadingSpec with
@@ -136,11 +140,11 @@ spec:
           env:
             # The model to serve. Every engine on the node must serve the same
             # one: the pool is one namespace of interchangeable chunks. Its
-            # chunks are 2097152 bytes at the default block size, the
+            # chunks are 9437184 bytes at the default block size, the
             # --kv-bytes-per-chunk in daemonset.yaml; another model needs
             # another one (docs/deployment.md, The chunk size).
             - name: MODEL
-              value: meta-llama/Llama-3.1-8B-Instruct
+              value: Qwen/Qwen3-8B
             # The GitHub repository and git ref whose kvpoold/ is installed:
             # the release tag of the server's version (docs/deployment.md,
             # Images). `make dev-deploy` points both at a fork's commit.
@@ -163,13 +167,13 @@ spec:
               value: /work/cache
             - name: TRITON_CACHE_DIR
               value: /work/cache/triton
-            # The model above is gated: create the Secret first, with
-            # `oc create secret generic hf-token --from-literal=HF_TOKEN=<token>`.
-            # It is optional so that a public model needs none.
+            # For a gated model, create the Secret first, with
+            # `oc create secret generic llm-d-hf-token --from-literal=HF_TOKEN=<token>`.
+            # It is optional: the model above is public and needs none.
             - name: HF_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: hf-token
+                  name: llm-d-hf-token
                   key: HF_TOKEN
                   optional: true
           resources:
