@@ -35,7 +35,11 @@ def activator_process(
     logger.info(f"Activator P{process_num} started - monitoring every {logger_interval}s")
     logger.info(f"Activator P{process_num} thresholds: cleanup={cleanup_threshold}%, target={target_threshold}%")
 
-    deletion_active = False
+    # A replacement activator inherits the shared deletion flag from the one it
+    # replaces. Starting from that flag lets it turn deletion off once usage is
+    # back at or below the target, and avoids activating deletion a second time
+    # while it is still on.
+    deletion_active = deletion_event.is_set()
     last_stats_send_time = 0.0
 
     try:
