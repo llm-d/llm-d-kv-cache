@@ -60,13 +60,15 @@ def wait_before_rescan(delay: float, deletion_event, shutdown_event, was_deletin
         shutdown_event.wait(min(remaining, 0.5))
 
 
-def safe_scandir(path: str, op_watch: OpWatch | None = None) -> Iterator[os.DirEntry]:
+def safe_scandir(path: str, op_watch: OpWatch | None = None, follow_symlinks: bool = True) -> Iterator[os.DirEntry]:
     """
     Safely scan a directory, handling filesystem errors.
 
     Yields directory entries, or nothing when the directory cannot be opened.
     This reduces exception handling duplication while maintaining streaming behavior.
     Opening it and each step to the next entry are recorded on op_watch (if provided).
+    Such a step also asks for the type of the entry, so pass follow_symlinks as in the
+    is_dir() that the caller uses.
     """
     try:
         entries = watched(op_watch, path, os.scandir)
@@ -77,7 +79,8 @@ def safe_scandir(path: str, op_watch: OpWatch | None = None) -> Iterator[os.DirE
         entry = next(entries, None)
         if entry is not None:
             with contextlib.suppress(OSError):
-                entry.is_dir()  # takes a stat on some filesystems; the entry keeps the answer
+                # takes a stat on some filesystems; the entry keeps the answer
+                entry.is_dir(follow_symlinks=follow_symlinks)
         return entry
 
     with entries:
@@ -136,7 +139,7 @@ def _iter_rank_dirs(cache_path: Path, op_watch: OpWatch | None = None) -> Iterat
     stack: list[str] = [str(cache_path)]
     while stack:
         current = stack.pop()
-        for entry in safe_scandir(current, op_watch):
+        for entry in safe_scandir(current, op_watch, follow_symlinks=False):
             # follow_symlinks=False: avoid unbounded recursion if a symlink
             # cycle is present under the cache root.
             if not entry.is_dir(follow_symlinks=False):
@@ -455,13 +458,15 @@ def crawler_process(
                         continue
                     try:
                         file_queue.put(str(file_path), timeout=QUEUE_PUT_TIMEOUT_SECONDS)
+                        files_queued += 1
                         break
                     except queue.Full:
                         report_stats()
+                    except ValueError as e:  # the path is too long for the queue
+                        logger.warning(f"Skipping {file_path}: {e}")
+                        break
                 else:
                     break
-
-                files_queued += 1
 
                 # Log progress periodically
                 if files_queued % 1000 == 0:

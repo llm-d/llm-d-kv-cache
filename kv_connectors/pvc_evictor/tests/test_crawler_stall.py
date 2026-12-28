@@ -3,7 +3,9 @@
 import logging
 import multiprocessing
 import os
+import pickle
 import queue
+import select
 import signal
 import sys
 import threading
@@ -42,7 +44,7 @@ def _cold_file(cache, folder, name):
 
 
 def test_every_filesystem_call_is_watched_and_a_finished_sweep_is_progress(tmp_path, monkeypatch):
-    watch, calls, unwatched, progress = OpWatch(), set(), [], set()
+    watch, calls, unwatched, progress, followed = OpWatch(), set(), [], set(), []
 
     def on_call(name, path):
         calls.add(name)
@@ -64,7 +66,9 @@ def test_every_filesystem_call_is_watched_and_a_finished_sweep_is_progress(tmp_p
             return is_type()
 
         def is_dir(self, follow_symlinks=True):
-            return self._type(self.entry.is_dir)
+            if follow_symlinks and self.entry.is_symlink():
+                followed.append(self.path)
+            return self._type(lambda: self.entry.is_dir(follow_symlinks=follow_symlinks))
 
         def is_file(self):
             return self._type(self.entry.is_file)
@@ -88,7 +92,8 @@ def test_every_filesystem_call_is_watched_and_a_finished_sweep_is_progress(tmp_p
             self.entries.close()
 
     path = _cold_file(tmp_path, "00_g0", "a.bin")
-    (tmp_path / "model_r0" / "abd").mkdir()  # empty, so its age is checked
+    (tmp_path / "model_r0" / "def").mkdir()  # empty, so its age is checked
+    (tmp_path / "link").symlink_to(tmp_path)  # may lead to another filesystem, so it is not followed
     recording_os = types.SimpleNamespace(
         DirEntry=os.DirEntry,
         scandir=Entries,
@@ -104,10 +109,27 @@ def test_every_filesystem_call_is_watched_and_a_finished_sweep_is_progress(tmp_p
         0, (0, 15), tmp_path, _config(10), threading.Event(), files, queue.Queue(), shutdown, None, watch
     )
 
-    assert unwatched == []
+    assert unwatched == [] and followed == []
     assert calls == {"exists", "scandir", "next", "type", "stat"}
     assert files.get_nowait() == path
     assert progress == {0} and watch.progress() == 1
+
+
+def test_path_too_long_for_the_queue_is_skipped(tmp_path, monkeypatch):
+    folder = tmp_path
+    while (left := select.PIPE_BUF - len(str(folder)) - len("/model_r0/abc/00_g0/")) > 250:
+        folder = folder / ("d" * min(200, left - 40))
+    long_path = _cold_file(folder, "00_g0", "a" * (left - 10) + ".bin")
+    path = _cold_file(tmp_path, "00_g0", "a.bin")
+    files, shutdown = BoundedPipeQueue(10, writers=1), threading.Event()
+    monkeypatch.setattr(crawler, "setup_logging", lambda *_: None)
+    monkeypatch.setattr(crawler, "wait_before_rescan", lambda *_: shutdown.set())
+
+    crawler.crawler_process(0, (0, 15), tmp_path, _config(10), threading.Event(), files, queue.Queue(), shutdown)
+
+    assert len(long_path) < select.PIPE_BUF < len(pickle.dumps(long_path))
+    assert files.get(timeout=0) == path and files.empty()
+    assert shutdown.is_set()  # the sweep went on to its end
 
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="needs fork")
