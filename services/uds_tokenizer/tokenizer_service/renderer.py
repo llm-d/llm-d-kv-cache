@@ -47,6 +47,11 @@ class RendererService:
 
     def load_renderer(self, model_name: str, chat_template: str | None = None) -> bool:
         """Load (or no-op if already loaded) a renderer for model_name."""
+        # Renderers are published only after construction and never removed.
+        # A cache hit must not wait for another model to load.
+        if model_name in self._renderers:
+            return True
+
         with self._lock:
             if model_name in self._renderers:
                 return True

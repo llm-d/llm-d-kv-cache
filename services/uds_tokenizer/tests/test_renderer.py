@@ -68,6 +68,7 @@ def test_render_keeps_event_loop_responsive_during_model_loading(monkeypatch, me
     renderer_service = RendererService()
     loading_started = threading.Event()
     release_loading = threading.Event()
+    loading_finished = threading.Event()
     expected = SimpleNamespace(request_id="request-id", token_ids=[1], features=None)
 
     class ServingRender:
@@ -82,6 +83,7 @@ def test_render_keeps_event_loop_responsive_during_model_loading(monkeypatch, me
             loading_started.set()
             # Bound the wait so a blocking regression cannot deadlock the test.
             release_loading.wait(timeout=2)
+            loading_finished.set()
         return ServingRender()
 
     monkeypatch.setattr(renderer_service, "_build_serving_render", build_renderer)
@@ -107,9 +109,10 @@ def test_render_keeps_event_loop_responsive_during_model_loading(monkeypatch, me
             try:
                 await asyncio.sleep(0)
                 assert not task.done(), "Renderer lookup blocked the event loop"
+                result = await task
+                assert not loading_finished.is_set(), "Cache hit waited for loading"
             finally:
                 release_loading.set()
-                result = await task
             assert result == (expected if method == "render_chat" else [expected])
 
         asyncio.run(render())
