@@ -292,9 +292,9 @@ class TestStreamCacheFilesWithMapper:
         real_safe_scandir = crawler.safe_scandir
         real_is_dir_empty = crawler.is_dir_empty
 
-        def recording_safe_scandir(path: str):
+        def recording_safe_scandir(path: str, op_watch=None):
             scanned.append(path)
-            return real_safe_scandir(path)
+            return real_safe_scandir(path, op_watch)
 
         def recording_is_dir_empty(path: str):
             emptiness_checked.append(path)
@@ -369,9 +369,9 @@ class TestStreamCacheFilesWithMapper:
         real_safe_scandir = crawler.safe_scandir
         real_is_dir_empty = crawler.is_dir_empty
 
-        def recording_safe_scandir(path: str):
+        def recording_safe_scandir(path: str, op_watch=None):
             scanned.append(path)
-            return real_safe_scandir(path)
+            return real_safe_scandir(path, op_watch)
 
         def recording_is_dir_empty(path: str):
             emptiness_checked.append(path)
@@ -413,9 +413,9 @@ class TestStreamCacheFilesWithMapper:
         real_safe_scandir = crawler.safe_scandir
         real_is_dir_empty = crawler.is_dir_empty
 
-        def recording_safe_scandir(path: str):
+        def recording_safe_scandir(path: str, op_watch=None):
             scanned.append(path)
-            return real_safe_scandir(path)
+            return real_safe_scandir(path, op_watch)
 
         def recording_is_dir_empty(path: str):
             emptiness_checked.append(path)

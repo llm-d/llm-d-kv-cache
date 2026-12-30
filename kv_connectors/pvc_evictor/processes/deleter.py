@@ -12,6 +12,7 @@ from typing import Any
 
 from config import DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES
 from utils.file_age import is_recently_accessed
+from utils.pipe_queue import BoundedPipeQueue
 from utils.stall import OpWatch, watched
 from utils.system import setup_logging
 
@@ -253,7 +254,7 @@ def deleter_process(
     cache_path: Path,
     config_dict: dict,
     deletion_event: multiprocessing.Event,
-    file_queue: multiprocessing.Queue,
+    file_queue: BoundedPipeQueue,
     result_queue: multiprocessing.Queue,
     shutdown_event: multiprocessing.Event,
     folder_queue: Any = None,

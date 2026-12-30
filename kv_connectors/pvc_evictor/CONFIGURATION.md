@@ -21,11 +21,12 @@ All configuration is done through environment variables. These can be set direct
 |----------|------|---------|--------------|-------------|
 | `NUM_CRAWLER_PROCESSES` | int | `8` | 1, 2, 4, 8, 16 | Number of crawler processes (P1-PN) |
 | `LOGGER_INTERVAL_SECONDS` | float | `0.5` | > 0 | Activator monitoring interval (seconds) |
-| `FILE_QUEUE_MAXSIZE` | int | `10000` | > 0 | Max items in queue when deletion is ON |
+| `FILE_QUEUE_MAXSIZE` | int | `10000` | > 0 | Max items in queue when deletion is ON. The pipe behind the queue holds 1 MiB of paths (about 6,600 of 140 characters) plus what the deleter has read from it, so values above about 13,000 have no effect |
 | `FILE_QUEUE_MIN_SIZE` | int | `1000` | > 0 | Pre-fill queue to this size when deletion is OFF |
 | `DELETION_BATCH_SIZE` | int | `100` | > 0 | Files per deletion batch (deleter process) |
 | `FILE_ACCESS_TIME_THRESHOLD_MINUTES` | float | `60.0` | >= 0 | Skip files accessed within this time (minutes) |
 | `DELETER_STALL_TIMEOUT_SECONDS` | float | `300.0` | >= 0 | Replace the deleter once when a single `stat` or `unlink` runs longer than this; if it cannot be stopped or its replacement stalls too, log the deleter as unhealthy and keep monitoring. `0` disables the check |
+| `CRAWLER_STALL_TIMEOUT_SECONDS` | float | `300.0` | >= 0 | Replace a crawler once when a single filesystem call (`scandir`, `stat`) runs longer than this; the next restart needs a finished sweep. Otherwise as for the deleter. `0` disables the check |
 
 ### Empty Directory Cleanup
 
@@ -72,6 +73,7 @@ config:
   deletionBatchSize: 100
   fileAccessTimeThresholdMinutes: 60
   deleterStallTimeoutSeconds: 300
+  crawlerStallTimeoutSeconds: 300
   
   # Safety Configuration
   dryRun: false
@@ -100,6 +102,7 @@ DEFAULT_FILE_QUEUE_MIN_SIZE = 1000
 DEFAULT_DELETION_BATCH_SIZE = 100
 DEFAULT_FILE_ACCESS_TIME_THRESHOLD_MINUTES = 60.0
 DEFAULT_DELETER_STALL_TIMEOUT_SECONDS = 300.0
+DEFAULT_CRAWLER_STALL_TIMEOUT_SECONDS = 300.0
 ```
 
 ## Advanced Configuration

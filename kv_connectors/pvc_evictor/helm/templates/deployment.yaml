@@ -69,6 +69,8 @@ spec:
           value: {{ .Values.config.fileAccessTimeThresholdMinutes | quote }}
         - name: DELETER_STALL_TIMEOUT_SECONDS
           value: {{ .Values.config.deleterStallTimeoutSeconds | quote }}
+        - name: CRAWLER_STALL_TIMEOUT_SECONDS
+          value: {{ .Values.config.crawlerStallTimeoutSeconds | quote }}
 
         # Empty Directory Cleanup
         - name: ENABLE_DIR_CLEANUP

@@ -7,9 +7,9 @@ import time
 import pytest
 from processes.crawler import crawler_process
 from processes.deleter import deleter_process
-from utils.pipe_queue import PipeQueue
+from utils.pipe_queue import BoundedPipeQueue, PipeQueue
 
-# More paths than a pipe buffers, so the queue's feeder thread cannot flush them.
+# More paths than a pipe holds by default.
 ITEMS = 1500
 
 CONFIG = {
@@ -33,7 +33,7 @@ def _cold_files(root, count, per_dir):
 def _assert_exits_on_shutdown(process, unread, shutdown_event, feed=(), into=None):
     process.start()
     try:
-        for item in feed:  # after start(), so that fork sees no feeder thread
+        for item in feed:
             into.put(item)
         deadline = time.monotonic() + 30
         while not unread():
@@ -52,7 +52,7 @@ def _assert_exits_on_shutdown(process, unread, shutdown_event, feed=(), into=Non
 @pytest.mark.parametrize("unread", ["files", "folders"])
 def test_crawler_exits_with_unread_queue(tmp_path, unread):
     deletion, shutdown = multiprocessing.Event(), multiprocessing.Event()
-    files = multiprocessing.Queue(maxsize=ITEMS)
+    files = BoundedPipeQueue(ITEMS, writers=1)
     folders, results = PipeQueue(), PipeQueue()  # must outlive start() under spawn
     if unread == "files":
         _cold_files(tmp_path, ITEMS, per_dir=ITEMS)
@@ -65,7 +65,7 @@ def test_crawler_exits_with_unread_queue(tmp_path, unread):
         target=crawler_process,
         args=(0, (0, 15), tmp_path, CONFIG, deletion, files, results, shutdown, folders),
     )
-    _assert_exits_on_shutdown(process, files.full if unread == "files" else folders._reader.poll, shutdown)
+    _assert_exits_on_shutdown(process, (files if unread == "files" else folders)._reader.poll, shutdown)
 
 
 def test_deleter_exits_with_unread_folder_queue(tmp_path):
