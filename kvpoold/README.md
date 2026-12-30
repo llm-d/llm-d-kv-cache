@@ -55,7 +55,7 @@ On Kubernetes, `deploy/` has the manifests: the ServiceAccount both pods run as,
 ## Limits
 
 - An engine that dies without sending `Leave` holds its pins and its in-flight writes until the server notices: after three missed probes (about three seconds), plus `--transfer-timeout-seconds` (300 by default). Until then, those chunks cannot be evicted.
-- Restarting the server means restarting the node's engines. A new server starts a new region and an empty pool; the engines that were running keep serving without the pool.
+- A clean restart of the server keeps the pool's contents: the region's files and the records are restored, and the chunks restored as being copied are held for `--transfer-timeout-seconds`. The engines running at the restart serve without the pool until they restart. After a crash, a failed save, and with a cache policy loaded from a module path, the pool starts empty and with a new region.
 - Every engine on the node must run the same model, config and layout, with the same block hash function and `PYTHONHASHSEED`, and nothing checks it. An engine with another layout corrupts chunks or crashes a worker with SIGBUS. An engine with another model that has the same tokenizer and layout loads the wrong KV.
 - The pool publishes no KV events.
 - A load of a chunk that is still being written is not waited for: vLLM commits to such a chunk and holds the request until it is readable, but the server pins only readable chunks, so it answers `NotCommitted` and vLLM computes those tokens.

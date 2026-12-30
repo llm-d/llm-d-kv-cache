@@ -15,6 +15,7 @@
 """``ServerConfig``: everything a pool server is started with."""
 
 import mmap
+import os
 from dataclasses import dataclass
 
 
@@ -23,7 +24,10 @@ class ServerConfig:
     address: str
     """ZMQ endpoint the server binds, e.g. ``ipc:///host-shm/kvpoold.sock``."""
     region_dir: str
-    """Directory for the region's files, e.g. ``/host-shm``."""
+    """Directory for the region's files, e.g. ``/host-shm``. Normalized to an
+    absolute path with no trailing slash or ``..``, the form the region's paths
+    are compared against. Symlinks are kept: engines open the paths the server
+    sends them, in their own containers."""
     pool_bytes: int
     """Size of the shared CPU pool."""
     kv_bytes_per_chunk: int
@@ -42,6 +46,8 @@ class ServerConfig:
     loads and stores that never complete, and reclaims that get no answer."""
 
     def __post_init__(self) -> None:
+        # One spelling of the directory, so the region's paths compare equal to it.
+        object.__setattr__(self, "region_dir", os.path.normpath(os.path.abspath(self.region_dir)))
         # vLLM's region maps whole pages per chunk.
         if self.kv_bytes_per_chunk <= 0 or self.kv_bytes_per_chunk % mmap.PAGESIZE:
             raise ValueError(

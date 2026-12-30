@@ -31,6 +31,7 @@ reservation once its lease ends, and frees anything still held after
 """
 
 import logging
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from itertools import chain
 from time import monotonic
@@ -39,10 +40,14 @@ from typing import TYPE_CHECKING
 from vllm.v1.kv_offload.base import LookupResult, ReqContext, StoreTrigger
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
+from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 
-from kvpoold.api.v1 import OffloadKey
+from kvpoold.api.v1 import OffloadKey, ShmFileRegion
 from kvpoold.api.v1 import StoreTrigger as APIStoreTrigger
 from kvpoold.server.clients import ClientContext, Commit, Load, Store
+from kvpoold.server.snapshot import ARCState, ChunkEntry, Segment, Snapshot, SnapshotRefused
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import OffloadingConnectorStats
@@ -71,6 +76,7 @@ class Pool:
     ) -> None:
         self.lease_seconds = lease_seconds
         self.transfer_timeout_seconds = transfer_timeout_seconds
+        self.cache_policy_module_path = cache_policy_module_path
         self.manager = CPUOffloadingManager(
             num_chunks,
             cache_policy=cache_policy,
@@ -350,3 +356,150 @@ class Pool:
         """Fail the store's unfinished writes in vLLM. The caller has already removed
         the store from its records."""
         self.manager.complete_store(list(store.keys), _NO_REQUEST, trigger=store.trigger, success=False)
+
+    # --- Snapshot -------------------------------------------------------------
+
+    def to_snapshot(self, region: ShmFileRegion, segments: list[Segment]) -> Snapshot | None:
+        """The pool's records for a clean stop, with ``segments``: the region's
+        segments and each file's device and inode. Returns None unless the cache
+        policy is one of the built-ins, LRU or ARC, loaded by name."""
+        if self.cache_policy_module_path is not None:
+            return None
+        policy = self.manager._policy
+        if type(policy) is ARCCachePolicy:
+            # T2 is the chunks not in T1, so only T1 and the ghosts are kept.
+            arc: ARCState | None = ARCState(
+                t1=list(policy.t1),
+                b1=list(policy.b1),
+                b2=list(policy.b2),
+                target_t1_size=policy.target_t1_size,
+            )
+            chunks = {**policy.t1, **policy.t2}
+            order = [*policy.t1, *policy.t2]
+        elif type(policy) is LRUCachePolicy:
+            # LRU's own eviction order breaks a rank tie by key.
+            order = sorted(policy.chunks, key=lambda key: (policy._ranks[key], key))
+            arc = None
+            chunks = policy.chunks
+        else:
+            return None
+
+        manager = self.manager
+        return Snapshot(
+            region_id=region.region_id,
+            num_chunks=region.num_chunks,
+            kv_bytes_per_chunk=region.kv_bytes_per_chunk,
+            segments=segments,
+            num_allocated_chunks=manager._num_allocated_chunks,
+            chunks=[ChunkEntry(key=key, chunk_id=chunks[key].chunk_id, ref_cnt=chunks[key].ref_cnt) for key in order],
+            arc=arc,
+        )
+
+    @classmethod
+    def from_snapshot(cls, snapshot: Snapshot, now: float, **pool_args) -> "Pool":
+        """The pool a clean stop's snapshot describes: build it, check the snapshot
+        fits it, apply the snapshot's records, and return it. ``pool_args`` are
+        ``Pool``'s constructor arguments except ``num_chunks``, which comes from the
+        snapshot's region. Raises ``SnapshotRefused`` and never returns a partly
+        restored pool.
+
+        Every pin and write becomes one departed engine's records, expiring
+        ``transfer_timeout_seconds`` from ``now``: they have no owner, so only the
+        sweep frees them."""
+        pool = cls(snapshot.num_chunks, **pool_args)
+        chunks = pool._check_snapshot(snapshot)
+        pool._apply_snapshot(snapshot, chunks, now)
+        return pool
+
+    def _check_snapshot(self, snapshot: Snapshot) -> dict[bytes, ChunkEntry]:
+        """Check that the snapshot fits this pool and its chunk ids are sound;
+        return its chunks by key."""
+        policy = self.manager._policy
+        if not 0 <= snapshot.num_allocated_chunks <= self.manager._num_chunks:
+            raise SnapshotRefused(f"{snapshot.num_allocated_chunks} allocated chunks, not within the pool")
+        if self.cache_policy_module_path is not None:
+            raise SnapshotRefused("the pool's cache policy was loaded from a module path")
+        if snapshot.arc is None:
+            if type(policy) is not LRUCachePolicy:
+                raise SnapshotRefused("an LRU snapshot, but this pool's cache policy is not LRU")
+        elif type(policy) is not ARCCachePolicy:
+            raise SnapshotRefused("an ARC snapshot, but this pool's cache policy is not ARC")
+
+        chunks: dict[bytes, ChunkEntry] = {}
+        chunk_ids: set[int] = set()
+        for chunk in snapshot.chunks:
+            if chunk.key in chunks or not 0 <= chunk.chunk_id < snapshot.num_allocated_chunks:
+                raise SnapshotRefused("a chunk duplicated or out of range")
+            if chunk.chunk_id in chunk_ids:
+                raise SnapshotRefused("two chunks with the same chunk id")
+            if chunk.ref_cnt < -1:
+                raise SnapshotRefused(f"a chunk with ref_cnt {chunk.ref_cnt}")
+            chunks[chunk.key] = chunk
+            chunk_ids.add(chunk.chunk_id)
+        return chunks
+
+    def _apply_snapshot(self, snapshot: Snapshot, chunks: dict[bytes, ChunkEntry], now: float) -> None:
+        """Load a validated snapshot's records into the pool."""
+        manager = self.manager
+        policy = manager._policy
+        manager._num_allocated_chunks = snapshot.num_allocated_chunks
+        # Chunks not handed out are the free ids; nothing depends on which freed
+        # id is reused first.
+        used = {chunk.chunk_id for chunk in chunks.values()}
+        manager._free_list = [chunk_id for chunk_id in range(snapshot.num_allocated_chunks) if chunk_id not in used]
+        manager._num_evictable_cache_chunks = sum(chunk.ref_cnt == 0 for chunk in chunks.values())
+        manager._num_write_pending_chunks = sum(chunk.ref_cnt == -1 for chunk in chunks.values())
+
+        ready_time = monotonic()
+
+        def status(chunk: ChunkEntry) -> ChunkStatus:
+            chunk_status = ChunkStatus(chunk.chunk_id)  # ref_cnt -1, for a write
+            if chunk.ref_cnt >= 0:
+                chunk_status.ref_cnt = chunk.ref_cnt
+                # vLLM measures a chunk's lifetime and time to first demand from
+                # these; the snapshot does not keep them, so they start now.
+                chunk_status.ready_time = chunk_status.last_demand_time = ready_time
+            return chunk_status
+
+        if snapshot.arc is None:
+            # In eviction order, so each key gets a later rank than the last.
+            for chunk in snapshot.chunks:
+                policy.insert(chunk.key, status(chunk), _NO_REQUEST)
+        else:
+            assert isinstance(policy, ARCCachePolicy)
+            t1 = set(snapshot.arc.t1)
+            # OrderedDicts: vLLM's ARC calls move_to_end and popitem(last=False).
+            policy.t1 = OrderedDict((chunk.key, status(chunk)) for chunk in snapshot.chunks if chunk.key in t1)
+            policy.t2 = OrderedDict((chunk.key, status(chunk)) for chunk in snapshot.chunks if chunk.key not in t1)
+            policy.b1 = OrderedDict.fromkeys(snapshot.arc.b1)
+            policy.b2 = OrderedDict.fromkeys(snapshot.arc.b2)
+            policy.target_t1_size = snapshot.arc.target_t1_size
+
+        # Under negative call ids, which no engine names, so only the sweep frees
+        # them. Pin layer n holds every key pinned at least n times.
+        client = ClientContext(client_id=RESTORED_CLIENT_ID)
+        expires_at = now + self.transfer_timeout_seconds
+        # Each chunk adds its key to layers 1..ref_cnt, so the work is the total
+        # pin count, whatever the largest count is.
+        layer_keys: list[set[bytes]] = []
+        for key, chunk in chunks.items():
+            for layer in range(chunk.ref_cnt):
+                if layer == len(layer_keys):
+                    layer_keys.append(set())
+                layer_keys[layer].add(key)
+        layers = len(layer_keys)
+        for layer, keys in enumerate(layer_keys, start=1):
+            client.loads[-layer] = Load(keys=keys, expires_at=expires_at)
+        writes = [key for key, chunk in chunks.items() if chunk.ref_cnt == -1]
+        if writes:
+            client.stores[-layers - 1] = Store(
+                keys=set(writes), trigger=StoreTrigger.ON_COMPUTE, lease_ends_at=expires_at, expires_at=expires_at
+            )
+            client.writes.update(dict.fromkeys(writes, -layers - 1))
+        if not client.is_empty:
+            self.departed.append(client)
+
+
+RESTORED_CLIENT_ID = "<restored>"
+"""The id of the departed client that holds the pins and writes of a pool built
+from a snapshot."""

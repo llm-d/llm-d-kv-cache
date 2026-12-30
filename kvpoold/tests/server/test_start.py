@@ -13,8 +13,8 @@
 # limitations under the License.
 
 
-"""Start: a server removes the files of an earlier region, then creates and
-pre-faults its own before it serves."""
+"""Start: with no snapshot to restore, a server creates and pre-faults its own
+region before it serves."""
 
 import contextlib
 import mmap
@@ -29,7 +29,6 @@ from kvpoold.server.region import REGION_FILE_NAME
 
 from .conftest import POOL_CHUNKS, server_config
 from .fake_engine import KV_BYTES_PER_CHUNK
-from .helpers import lookup, store
 
 
 def region_files(directory) -> list[str]:
@@ -72,42 +71,6 @@ def test_the_region_stays_allocated_with_no_mapping_or_fd_held_by_the_server(tie
         with open(path, "r+b") as f, mmap.mmap(f.fileno(), length) as m:
             m[length - 1] = 1
             assert m[length - 1] == 1
-
-
-def test_a_new_server_replaces_the_region_an_earlier_one_left(tier, start_tier):
-    region = tier.server.region
-    path, _, length = region.segments[0]
-    with open(path, "r+b") as f, mmap.mmap(f.fileno(), length) as m:
-        m[0] = 1
-    tier.stop()
-
-    replaced = start_tier().server.region
-    assert replaced.region_id != region.region_id
-    assert [p for p, _, _ in replaced.segments] == [p for p, _, _ in region.segments]
-    with open(path, "rb") as f:
-        assert f.read(1) == b"\0"
-
-
-def test_a_new_server_starts_an_empty_pool(tier, start_tier, engine):
-    store(engine(), "r1", [0])
-    tier.stop()
-
-    start_tier()
-    assert lookup(engine(), "r2", 0) == "miss"
-
-
-def test_region_files_in_the_directory_are_removed_at_start(start_tier, tmp_path):
-    stray = tmp_path / REGION_FILE_NAME
-    stray.write_bytes(b"left by an earlier server")
-    stray_segment = tmp_path / f"{REGION_FILE_NAME}.1"
-    stray_segment.write_bytes(b"left by an earlier server")
-    other = tmp_path / "other-file"
-    other.write_bytes(b"not the region's")
-
-    region = start_tier().server.region
-    assert region_files(tmp_path) == sorted(os.path.basename(path) for path, _, _ in region.segments)
-    assert stray.read_bytes()[:25] == bytes(25)
-    assert other.exists()
 
 
 @pytest.mark.parametrize(

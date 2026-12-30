@@ -15,18 +15,21 @@
 """The pool server's request loop.
 
 One thread serves every engine on the node through one ROUTER socket. Each
-engine process has a DEALER to it. A message
-arrives as the sender's identity (routing id), an empty delimiter and one msgpack payload,
-and a reply goes back the same way.
+engine process has its own DEALER connected to that socket. A message arrives
+as the sender's routing id, an empty delimiter and one msgpack payload, and a
+reply goes back the same way.
 
-Start and stop: at start, the server removes the region files an earlier
-instance left in the region directory, then creates the pool's records and its
-region, pre-faulting every page, and only then binds its socket, so engines
-cannot reach it before the pool exists. The region holds ``pool_bytes //
-kv_bytes_per_chunk`` chunks of the configured chunk size, and an attach with
-another chunk size is refused. Engines that hold the earlier instance's region
-must be restarted. The server's ``serve`` loops until it is told to stop, and
-``close`` closes the sockets; the region's files stay.
+Start: the server builds the pool's records, then takes over the region a
+previous instance left if a snapshot from a clean stop describes it (see
+``server/snapshot.py``), and otherwise creates and pre-faults a new region.
+The region holds ``pool_bytes // kv_bytes_per_chunk`` chunks of the configured
+chunk size, and an attach with another chunk size is refused. The server binds
+its socket only after all of this, so engines cannot reach it before the pool
+exists. Engines that were running under an earlier region must be restarted.
+
+Stop: ``serve`` loops until it is told to stop, then drains the messages
+already queued and saves the snapshot. ``close`` closes the sockets; the
+region's files stay for the next start.
 """
 
 import json
@@ -34,10 +37,12 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from typing import NamedTuple
 
 import msgspec
 import zmq
 from vllm.utils.network_utils import make_zmq_socket
+from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 
 from kvpoold.api.v1 import (
     HEARTBEAT_IVL_MS,
@@ -72,14 +77,25 @@ from kvpoold.server.clients import ClientContext
 from kvpoold.server.config import ServerConfig
 from kvpoold.server.pool import Pool
 from kvpoold.server.region import create_region, remove_region_files
+from kvpoold.server.snapshot import Segment, Snapshot, SnapshotRefused, segments_of
 
 logger = logging.getLogger(__name__)
 
 PROBES_MISSED_LIMIT = 3
 """How many probes in a row a scheduler may miss before the server treats it as
-gone. Times the sweep interval, this is longer than a reconnect takes."""
+gone. With the sweep interval, this is longer than a reconnect takes."""
 DRAIN_FLUSH_MS = 1000
-"""How long ``close()`` after a drain waits for the ``Draining`` replies to go out."""
+"""How long ``close()`` waits after a drain for the queued ``Draining`` replies to
+be sent."""
+
+
+class _Start(NamedTuple):
+    """What a start serves from: the pool, its region, and the region's segment
+    files as the start created or restored them."""
+
+    pool: Pool
+    region: ShmFileRegion
+    segments: list[Segment]
 
 
 class KVPooldServer:
@@ -93,36 +109,36 @@ class KVPooldServer:
         self._dump_requested = False
         """Set by ``request_dump``; the serve loop logs ``debug_state`` and clears it."""
         self.attaches = 0
-        """Attaches accepted since start, schedulers and workers, first and repeated."""
+        """Attaches accepted since start: schedulers and workers, first and repeated."""
         self.reclaims_sent = 0
         """``Reclaim`` messages sent since start."""
         self.departures = 0
         """Schedulers found gone by the probes since start."""
-        # The records first: a cache policy that cannot start costs no pre-fault.
-        self.pool = Pool(
-            config.num_chunks,
-            config.cache_policy,
-            config.lease_seconds,
-            config.transfer_timeout_seconds,
-            cache_policy_module_path=config.cache_policy_module_path,
-        )
-        # A new instance starts a new region, so the files of an earlier one are of no use.
-        remove_region_files(config.region_dir)
-        self.region: ShmFileRegion = create_region(config.region_dir, config.num_chunks, config.kv_bytes_per_chunk)
-        logger.info(
-            "Created the region: %d chunks of %d bytes in %d files",
-            self.region.num_chunks,
-            self.region.kv_bytes_per_chunk,
-            len(self.region.segments),
-        )
+        # An unknown cache policy fails the start before any file, the snapshot
+        # included, is touched.
+        CachePolicyFactory.get_cache_policy_cls(config.cache_policy, config.cache_policy_module_path)
+        # A snapshot from a clean stop lets this start keep the region it
+        # describes: its files and bytes stay, and the pool's records are
+        # restored. Otherwise the pool starts empty with a new region, whose files
+        # have new inodes so a late copy into the old region cannot reach them.
+        start = self._try_restore()
+        if start is None:
+            start = self._start_empty()
+        self.pool: Pool = start.pool
+        self.region: ShmFileRegion = start.region
+        self._segments: list[Segment] = start.segments
+        """The region's segment files as this instance created or restored them,
+        which the snapshot records: another instance may replace the files at
+        their paths later."""
         self._client_id_by_identity: dict[bytes, str] = {}
-        """Each client's request-sending connection's routing id (zmq identity), to
-        the client id. A GPU worker sends nothing after its attach, so it has no entry."""
+        """Routing id (ZMQ identity) of each client's request-sending connection,
+        mapped to the client id. A GPU worker sends nothing after its attach, so
+        it has no entry."""
 
         self._zmq_ctx = zmq.Context()
         self._router = make_zmq_socket(self._zmq_ctx, config.address, zmq.ROUTER, bind=True, linger=0)
-        # A send to a routing id with no connection fails instead of being dropped,
-        # which is how a probe learns that a scheduler is gone.
+        # A send to a routing id with no connection fails instead of being silently
+        # dropped, which is how a probe learns that a scheduler is gone.
         self._router.setsockopt(zmq.ROUTER_MANDATORY, 1)
         self._router.setsockopt(zmq.HEARTBEAT_IVL, HEARTBEAT_IVL_MS)
         self._router.setsockopt(zmq.HEARTBEAT_TIMEOUT, HEARTBEAT_TIMEOUT_MS)
@@ -133,10 +149,61 @@ class KVPooldServer:
     def clients(self) -> dict[str, ClientContext]:
         return self.pool.clients
 
+    def _pool_args(self) -> dict:
+        """``Pool``'s constructor arguments that come from the config, beyond the
+        chunk count."""
+        config = self.config
+        return {
+            "cache_policy": config.cache_policy,
+            "lease_seconds": config.lease_seconds,
+            "transfer_timeout_seconds": config.transfer_timeout_seconds,
+            "cache_policy_module_path": config.cache_policy_module_path,
+        }
+
+    def _try_restore(self) -> _Start | None:
+        """Restore the pool and region of a clean stop's snapshot. Returns None when
+        there is no snapshot or it is refused. The snapshot is read once: its file
+        is removed whatever the outcome."""
+        snapshot = Snapshot.load(self.config.region_dir)
+        Snapshot.remove(self.config.region_dir)
+        if snapshot is None:
+            return None
+        try:
+            snapshot.check_region(self.config.region_dir, self.config.kv_bytes_per_chunk, self.config.num_chunks)
+            pool = Pool.from_snapshot(snapshot, self._clock(), **self._pool_args())
+        except SnapshotRefused as refused:
+            logger.warning("Starting with a new region: %s", refused)
+            return None
+        logger.info(
+            "Restored the region: %d chunks of %d bytes in %d files",
+            snapshot.num_chunks,
+            snapshot.kv_bytes_per_chunk,
+            len(snapshot.segments),
+        )
+        # The files as the snapshot recorded them, not as they are now: another
+        # instance may have replaced them since.
+        return _Start(pool=pool, region=snapshot.region, segments=snapshot.segments)
+
+    def _start_empty(self) -> _Start:
+        """Remove the region files in the directory, and create an empty pool and a
+        new, pre-faulted region."""
+        config = self.config
+        pool = Pool(config.num_chunks, **self._pool_args())
+        remove_region_files(config.region_dir)
+        region = create_region(config.region_dir, config.num_chunks, config.kv_bytes_per_chunk)
+        logger.info(
+            "Created the region: %d chunks of %d bytes in %d files",
+            region.num_chunks,
+            region.kv_bytes_per_chunk,
+            len(region.segments),
+        )
+        return _Start(pool=pool, region=region, segments=segments_of(region))
+
     # --- Loop ---------------------------------------------------------------
 
     def serve(self, stop: threading.Event, poll_ms: int = 100) -> None:
-        """Serve until ``stop`` is set, then drain."""
+        """Serve until ``stop`` is set, then drain the messages already queued
+        and save the snapshot."""
         logger.info("pool server serving")
         while not stop.is_set():
             self.poll(poll_ms)
@@ -145,6 +212,7 @@ class KVPooldServer:
                 self._dump_requested = False
                 logger.info("kvpoold-debug %s", json.dumps(self.debug_state(), sort_keys=True))
         self.drain()
+        self.save_snapshot()
 
     def request_dump(self) -> None:
         """Ask the serve loop to log ``debug_state`` once, between messages. Safe to
@@ -153,7 +221,8 @@ class KVPooldServer:
 
     def debug_state(self) -> dict:
         """What the server holds, for debugging: the pool's chunks, each engine's
-        records with the seconds left on their deadlines, and counters since start."""
+        records and the seconds left on their deadlines, and the counters since
+        start."""
         now = self._clock()
 
         def left(at: float | None) -> float | None:
@@ -209,14 +278,31 @@ class KVPooldServer:
         }
 
     def drain(self) -> None:
-        """Answer every message already queued, then serve nothing more. Notices are
-        applied, so the records end consistent, and requests are answered
-        ``Draining``, so no engine waits out a call timeout. A message sent after
-        the drain may still be in flight; the engine's own call timeout covers it."""
+        """Handle the messages already queued and serve nothing new after that.
+        Notices are applied so the records end consistent, and requests are
+        answered ``Draining`` so no engine waits out a call timeout. A message sent
+        after the drain may still be in flight; the engine's own call timeout
+        covers it."""
         logger.info("pool server draining")
         self._draining = True
         while self.poll(0):
             pass
+
+    def save_snapshot(self) -> None:
+        """Write the pool's records beside the region for the next start. A failed
+        save is logged, and the next start is empty."""
+        try:
+            snapshot = self.pool.to_snapshot(self.region, self._segments)
+            if snapshot is None:
+                logger.warning(
+                    'Cache policy "%s" is not snapshotted; the next start is empty', self.config.cache_policy
+                )
+                return
+            snapshot.save(self.config.region_dir)
+        except Exception:
+            logger.exception("Failed to save the snapshot; the next start is empty")
+            return
+        logger.info("Saved the snapshot: %d chunks", len(snapshot.chunks))
 
     def sweep_if_due(self) -> None:
         """Run the pool's sweep if ``_sweep_interval`` has passed, send the
@@ -225,7 +311,7 @@ class KVPooldServer:
         if now < self._next_sweep:
             return
         self._next_sweep = now + self._sweep_interval
-        # Log a failed sweep and retry next interval, rather than stop the server.
+        # Log a failed sweep and retry at the next interval, rather than stop the server.
         try:
             self.pool.sweep(now)
             for client_id, call_id in self.pool.reclaims:
@@ -243,7 +329,7 @@ class KVPooldServer:
                 continue
             sent = self._send_to(identity, Probe())
             if sent is None:
-                continue  # the queue is full, so the connection is there
+                continue  # the send queue is full, so the connection is still there
             client.probes_missed = 0 if sent else client.probes_missed + 1
             if client.probes_missed >= PROBES_MISSED_LIMIT:
                 logger.warning("Scheduler of %s is gone; holding its records until they expire", client_id)
@@ -278,15 +364,15 @@ class KVPooldServer:
             identity, _, payload = frames
             self._handle(identity, payload)
             handled += 1
-        # The manager's counters are per batch and are reset when they are read,
-        # so read them once a batch.
+        # The manager's counters are per batch and reset when read, so read them
+        # once per batch.
         # TODO: export these as the server's stats instead of dropping them.
         self.pool.get_stats()
         return handled
 
     def close(self) -> None:
-        """Close the sockets. The region's files stay. After a drain, waits up to
-        ``DRAIN_FLUSH_MS`` for the ``Draining`` replies still queued to go out."""
+        """Close the sockets. The region's files stay. After a drain, wait up to
+        ``DRAIN_FLUSH_MS`` for the queued ``Draining`` replies to be sent."""
         self._router.close(linger=DRAIN_FLUSH_MS if self._draining else 0)
         self._zmq_ctx.destroy(linger=0)
 
@@ -309,12 +395,12 @@ class KVPooldServer:
 
         client = self._client(identity)
         if client is None:
-            # Requests are answered so the sender knows it is not attached;
-            # notices from a process that has not attached are dropped.
+            # Answer requests so the sender learns it is not attached; drop
+            # notices from a process that has not attached.
             if isinstance(message, Request):
                 self._send_to(identity, UnknownClient(call_id=message.call_id))
             return
-        # Any message proves the scheduler's connection is there.
+        # Any message proves the scheduler's connection is still there.
         client.probes_missed = 0
 
         try:
@@ -332,8 +418,8 @@ class KVPooldServer:
         return self.clients.get(client_id) if client_id is not None else None
 
     def _send_to(self, identity: bytes, message: FromServer) -> bool | None:
-        """Send ``message`` to the connection ``identity`` names. Return True if it
-        was sent, False if that connection is gone, and None if its queue is full."""
+        """Send ``message`` to the connection ``identity`` names. Returns True if
+        sent, False if that connection is gone, and None if its send queue is full."""
         try:
             self._router.send_multipart([identity, b"", self._encoder.encode(message)], flags=zmq.NOBLOCK)
         except zmq.Again:
@@ -345,7 +431,7 @@ class KVPooldServer:
         return True
 
     def _serve(self, client: ClientContext, message: ToServer) -> FromServer | None:
-        """Serve one message from an attached client; return the reply to a
+        """Handle one message from an attached client. Returns the reply for a
         request, or None for a notice."""
         pool = self.pool
         now = self._clock()
@@ -396,7 +482,7 @@ class KVPooldServer:
                     if transfer.store:
                         pool.complete_store(client, transfer.call_id, transfer.keys, transfer.success)
                     else:
-                        # A failed load is released as a done one.
+                        # A load's pins are released whether it succeeded or failed.
                         pool.complete_load(client, transfer.call_id, transfer.keys)
             case RequestFinished():
                 pool.request_finished(client, message.req_id)
@@ -418,8 +504,8 @@ class KVPooldServer:
         if msg.version != PROTOCOL_VERSION:
             return refuse(f"protocol version {msg.version}; this pool server speaks {PROTOCOL_VERSION}")
 
-        # Every engine copies with the chunk size it sends, so one that copies in
-        # a different size would not line up with the region's chunks.
+        # Each engine copies with the chunk size it sends, so an engine with a
+        # different size would not line up with the region's chunks.
         if msg.kv_bytes_per_chunk != self.region.kv_bytes_per_chunk:
             return refuse(
                 f"a chunk of {msg.kv_bytes_per_chunk} bytes; the pool's chunks are "
@@ -427,9 +513,9 @@ class KVPooldServer:
             )
 
         if msg.rank is None and msg.client_id in self.pool.clients:
-            # A scheduler attaching again starts a new session, which numbers its calls
-            # from 1 again. Move the old session's records aside so the call ids cannot
-            # collide; they are freed at the transfer timeout.
+            # A scheduler that attaches again starts a new session, which numbers
+            # its call ids from 1 again. Move the old session's records aside so
+            # the call ids cannot collide; they are freed at the transfer timeout.
             self.pool.disconnect_client(msg.client_id, self._clock())
         self.pool.attach_client(msg.client_id, msg.session_id if msg.rank is None else "")
         if msg.rank is None:
@@ -441,10 +527,10 @@ class KVPooldServer:
         return AttachOk(call_id=msg.call_id, region=self.region)
 
     def _forget_identity(self, client_id: str) -> None:
-        """Stop serving requests on the client's connection, so a new one may
-        take over: the client drops the earlier connection when it attaches again."""
-        # A node has a handful of engines, so rebuilding the map is cheaper to
-        # keep right than a reverse map kept only for an O(1) removal.
+        """Stop serving requests on the client's connection, so a new one may take
+        over: the client drops its earlier connection when it attaches again."""
+        # A node has only a handful of engines, so rebuilding the map is cheaper
+        # than keeping a reverse map just for an O(1) removal.
         self._client_id_by_identity = {
             identity: served for identity, served in self._client_id_by_identity.items() if served != client_id
         }
