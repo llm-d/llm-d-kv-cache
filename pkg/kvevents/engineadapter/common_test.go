@@ -47,6 +47,15 @@ func TestParseTopic_Plain(t *testing.T) {
 
 // TestGetHashAsUint64 tests hash format conversions.
 func TestGetHashAsUint64(t *testing.T) {
+	t.Run("compact msgpack integers", func(t *testing.T) {
+		hashes, err := convertBlockHashes([]any{int8(0), int8(127), uint8(255), uint16(65535), uint32(4294967295)})
+		require.NoError(t, err)
+		assert.Equal(t, []uint64{0, 127, 255, 65535, 4294967295}, hashes)
+
+		_, err = getHashAsUint64(int8(-1))
+		require.Error(t, err)
+	})
+
 	t.Run("uint64", func(t *testing.T) {
 		result, err := getHashAsUint64(uint64(42))
 		require.NoError(t, err)
