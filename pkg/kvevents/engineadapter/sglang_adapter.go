@@ -17,6 +17,7 @@ limitations under the License.
 package engineadapter
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -37,8 +38,16 @@ const (
 	sglangBlockRemovedMinFields = 2 // tag + block_hashes
 )
 
+// Required keys of map-encoded events, matching the minimum array fields above.
+var (
+	sglangBlockStoredRequiredKeys  = []string{"block_hashes", "parent_block_hash", "token_ids", "block_size"}
+	sglangBlockRemovedRequiredKeys = []string{"block_hashes"}
+)
+
 // SGLangAdapter implements the kvevents.EngineAdapter interface for SGLang engines.
-// SGLang uses the same msgpack wire format as vLLM but may omit trailing optional fields.
+// Older SGLang versions publish positional msgpack arrays (array_like=True) and
+// may omit trailing optional fields. Newer versions publish each event as a
+// field-name map with the tag under "type". Both encodings are accepted.
 type SGLangAdapter struct {
 	eventConverters map[string]func([]byte) (kvevents.GenericEvent, error)
 }
@@ -76,13 +85,17 @@ func (s *SGLangAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, 
 		return "", "", kvevents.EventBatch{}, fmt.Errorf("failed to decode SGLang event batch: %w", err)
 	}
 
-	genericEvents := make([]kvevents.GenericEvent, len(batch.Events))
-	for i, rawEventBytes := range batch.Events {
+	genericEvents := make([]kvevents.GenericEvent, 0, len(batch.Events))
+	for _, rawEventBytes := range batch.Events {
 		genericEvent, err := decodeEvent(rawEventBytes, s.eventConverters)
+		if errors.Is(err, errOwnedByOtherBackend) {
+			// Published by a storage backend this consumer does not know.
+			continue
+		}
 		if err != nil {
 			return "", "", kvevents.EventBatch{}, fmt.Errorf("failed to decode SGLang event: %w", err)
 		}
-		genericEvents[i] = genericEvent
+		genericEvents = append(genericEvents, genericEvent)
 	}
 
 	eventBatch := kvevents.EventBatch{
@@ -94,7 +107,9 @@ func (s *SGLangAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, 
 }
 
 // SGLang msgpack event structures.
-// These match the vLLM wire format (SGLang uses the same positional encoding).
+// Array-encoded events are decoded positionally; map-encoded events are
+// decoded by the field names in the msgpack tags. Unknown map keys (for
+// example "type", "cache_salt" or "session_id") are ignored.
 type msgpackSGLangEventBatch struct {
 	_                struct{} `msgpack:",array"`
 	TS               float64
@@ -104,22 +119,45 @@ type msgpackSGLangEventBatch struct {
 
 type msgpackSGLangBlockStoredEvent struct {
 	_               struct{} `msgpack:",array"`
-	Tag             string
-	BlockHashes     []any
-	ParentBlockHash any
-	TokenIds        []uint32
-	BlockSize       int
-	LoraID          *int    `msgpack:",omitempty"`
-	Medium          *string `msgpack:",omitempty"`
-	LoraName        *string `msgpack:",omitempty"`
-	ExtraKeys       []any   `msgpack:",omitempty"`
+	Tag             string   `msgpack:"type"`
+	BlockHashes     []any    `msgpack:"block_hashes"`
+	ParentBlockHash any      `msgpack:"parent_block_hash"`
+	TokenIds        []uint32 `msgpack:"token_ids"`
+	BlockSize       int      `msgpack:"block_size"`
+	LoraID          *int     `msgpack:"lora_id,omitempty"`
+	Medium          *string  `msgpack:"medium,omitempty"`
+	LoraName        *string  `msgpack:"lora_name,omitempty"`
+	ExtraKeys       []any    `msgpack:"extra_keys,omitempty"`
 }
 
 type msgpackSGLangBlockRemovedEvent struct {
 	_           struct{} `msgpack:",array"`
-	Tag         string
-	BlockHashes []any
-	Medium      *string `msgpack:",omitempty"`
+	Tag         string   `msgpack:"type"`
+	BlockHashes []any    `msgpack:"block_hashes"`
+	Medium      *string  `msgpack:"medium,omitempty"`
+}
+
+// sglangEventOwnership holds the ownership field of a map-encoded BlockStored
+// or BlockRemoved event. SGLang leaves it unset (or null) for blocks in its own
+// GPU/host memory; a publishing storage backend names itself there, and
+// consumers that do not know that owner must skip the event.
+type sglangEventOwnership struct {
+	Ownership *string `msgpack:"ownership"`
+}
+
+// errOwnedByOtherBackend marks an event ParseMessage skips because a storage
+// backend published it.
+var errOwnedByOtherBackend = errors.New("event is owned by a storage backend")
+
+// ownedByOtherBackend reports whether a map-encoded event names an owner. The
+// adapter knows no storage backends, so every such event is skipped. Array
+// encodings predate the field and are never owned.
+func ownedByOtherBackend(rawEventBytes []byte, eventName string) (bool, error) {
+	var owner sglangEventOwnership
+	if err := msgpack.Unmarshal(rawEventBytes, &owner); err != nil {
+		return false, fmt.Errorf("failed to decode %s ownership: %w", eventName, err)
+	}
+	return owner.Ownership != nil, nil
 }
 
 // padFields pads a msgpack array to the expected field count with nil values.
@@ -138,21 +176,45 @@ func padFields(rawEventBytes []byte, fields []any, expectedCount int) ([]byte, e
 	return paddedBytes, nil
 }
 
-// convertBlockStoredEvent decodes and converts a BlockStored event to a generic event.
-// Handles SGLang's shorter arrays by padding missing trailing optional fields with nil.
-func (s *SGLangAdapter) convertBlockStoredEvent(rawEventBytes []byte) (kvevents.GenericEvent, error) {
+// prepareArrayEvent validates the length of an array-encoded event and pads
+// missing trailing optional fields with nil so it matches the fixed-size struct.
+func prepareArrayEvent(rawEventBytes []byte, eventName string, minFields, fieldCount int) ([]byte, error) {
 	var fields []any
 	if err := msgpack.Unmarshal(rawEventBytes, &fields); err != nil {
-		return nil, fmt.Errorf("failed to decode BlockStored event: %w", err)
+		return nil, fmt.Errorf("failed to decode %s event: %w", eventName, err)
 	}
 
-	if len(fields) < sglangBlockStoredMinFields {
-		return nil, fmt.Errorf("BlockStored event has too few fields: %d (minimum %d)", len(fields), sglangBlockStoredMinFields)
+	if len(fields) < minFields {
+		return nil, fmt.Errorf("%s event has too few fields: %d (minimum %d)", eventName, len(fields), minFields)
 	}
 
-	eventBytes, err := padFields(rawEventBytes, fields, sglangBlockStoredFieldCount)
-	if err != nil {
-		return nil, err
+	return padFields(rawEventBytes, fields, fieldCount)
+}
+
+// convertBlockStoredEvent decodes and converts a BlockStored event to a generic event.
+// Handles SGLang's shorter arrays by padding missing trailing optional fields with nil,
+// and map-encoded events by decoding fields by name. It returns errOwnedByOtherBackend
+// for a map-encoded event owned by a storage backend, which ParseMessage drops.
+func (s *SGLangAdapter) convertBlockStoredEvent(rawEventBytes []byte) (kvevents.GenericEvent, error) {
+	eventBytes := rawEventBytes
+	if isMsgpackMap(rawEventBytes) {
+		if err := checkRequiredMapKeys(rawEventBytes, eventTagBlockStored, sglangBlockStoredRequiredKeys); err != nil {
+			return nil, err
+		}
+		owned, err := ownedByOtherBackend(rawEventBytes, eventTagBlockStored)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return nil, errOwnedByOtherBackend
+		}
+	} else {
+		var err error
+		eventBytes, err = prepareArrayEvent(rawEventBytes, eventTagBlockStored,
+			sglangBlockStoredMinFields, sglangBlockStoredFieldCount)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var event msgpackSGLangBlockStoredEvent
@@ -197,20 +259,29 @@ func (s *SGLangAdapter) convertBlockStoredEvent(rawEventBytes []byte) (kvevents.
 }
 
 // convertBlockRemovedEvent decodes and converts a BlockRemoved event to a generic event.
-// Handles SGLang's shorter arrays by padding missing trailing optional fields with nil.
+// Handles SGLang's shorter arrays by padding missing trailing optional fields with nil,
+// and map-encoded events by decoding fields by name. It returns errOwnedByOtherBackend
+// for a map-encoded event owned by a storage backend, which ParseMessage drops.
 func (s *SGLangAdapter) convertBlockRemovedEvent(rawEventBytes []byte) (kvevents.GenericEvent, error) {
-	var fields []any
-	if err := msgpack.Unmarshal(rawEventBytes, &fields); err != nil {
-		return nil, fmt.Errorf("failed to decode BlockRemoved event: %w", err)
-	}
-
-	if len(fields) < sglangBlockRemovedMinFields {
-		return nil, fmt.Errorf("BlockRemoved event has too few fields: %d (minimum %d)", len(fields), sglangBlockRemovedMinFields)
-	}
-
-	eventBytes, err := padFields(rawEventBytes, fields, sglangBlockRemovedFieldCount)
-	if err != nil {
-		return nil, err
+	eventBytes := rawEventBytes
+	if isMsgpackMap(rawEventBytes) {
+		if err := checkRequiredMapKeys(rawEventBytes, eventTagBlockRemoved, sglangBlockRemovedRequiredKeys); err != nil {
+			return nil, err
+		}
+		owned, err := ownedByOtherBackend(rawEventBytes, eventTagBlockRemoved)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return nil, errOwnedByOtherBackend
+		}
+	} else {
+		var err error
+		eventBytes, err = prepareArrayEvent(rawEventBytes, eventTagBlockRemoved,
+			sglangBlockRemovedMinFields, sglangBlockRemovedFieldCount)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var event msgpackSGLangBlockRemovedEvent
