@@ -22,7 +22,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/go-logr/logr"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -77,8 +76,7 @@ func NewInMemoryIndex(cfg *InMemoryIndexConfig) (*InMemoryIndex, error) {
 
 // InMemoryIndex is an in-memory implementation of the Index interface.
 type InMemoryIndex struct {
-	// mu protects engine-key-level check-and-act operations (Evict's allEmpty
-	// check + mapping removal vs Add's pod entry insertion) to prevent TOCTOU races.
+	// mu serializes changes to both mappings and their pod entries, before PodCache.mu.
 	mu sync.Mutex
 	// data holds the mapping of requestKeys to sets of pod identifiers.
 	data *lru.Cache[BlockHash, *PodCache]
@@ -160,57 +158,20 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	}
 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Add")
+	traceLogger.Info("adding pods to keys", "requestKeys", requestKeys, "pods", entries)
 
-	// Build engine->request mappings when engine keys are provided.
-	// The ratio of array lengths determines the mapping type:
-	//   equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
-	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
-	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
-	if engineKeys != nil {
-		mappings := engineToRequestMapping(engineKeys, requestKeys)
-		for ek, rks := range mappings {
-			m.engineToRequestKeys.Add(ek, rks)
-		}
-	}
-
-	// Store requestKey -> PodCache mappings for all request keys.
-	// Hold m.mu to prevent Evict from checking emptiness and removing the
-	// engine→request mapping while we are inserting pod entries.
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	for _, requestKey := range requestKeys {
-		var podCache *PodCache
-		var found bool
-
-		// Try to get existing cache first
-		podCache, found = m.data.Get(requestKey)
-		//nolint:nestif // double-checked locking pattern
+		podCache, found := m.data.Get(requestKey)
 		if !found {
-			// Create new cache
 			cache, err := lru.New[PodEntry, struct{}](m.podCacheSize)
 			if err != nil {
 				return fmt.Errorf("failed to create pod cache for key %s: %w", requestKey.String(), err)
 			}
-
-			newPodCache := &PodCache{
-				cache: cache,
-			}
-
-			// Try to add, but use existing if another thread added it first
-			// This is a bounded retry (1) - not perfectly safe but for practical use-cases and scenarios
-			// this should be sufficient
-			contains, _ := m.data.ContainsOrAdd(requestKey, newPodCache)
-			if contains {
-				podCache, found = m.data.Get(requestKey)
-				if !found { // Extremely irregular workload pattern - key evicted
-					m.data.Add(requestKey, newPodCache)
-					podCache = newPodCache
-				}
-			} else {
-				// We successfully added our cache
-				podCache = newPodCache
-			}
+			podCache = &PodCache{cache: cache}
+			m.data.Add(requestKey, podCache)
 		}
 
 		podCache.mu.Lock()
@@ -218,8 +179,12 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 			podCache.cache.Add(entry, struct{}{})
 		}
 		podCache.mu.Unlock()
+	}
 
-		traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries)
+	if engineKeys != nil {
+		for engineKey, keys := range engineToRequestMapping(engineKeys, requestKeys) {
+			m.engineToRequestKeys.Add(engineKey, keys)
+		}
 	}
 
 	return nil
@@ -234,82 +199,55 @@ func (m *InMemoryIndex) Evict(ctx context.Context, key BlockHash, keyType KeyTyp
 	}
 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Evict")
+	traceLogger.Info("evicting pods from key", "key", key, "keyType", keyType, "pods", entries)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	switch keyType {
 	case EngineKey:
-		rks, found := m.engineToRequestKeys.Get(key)
+		requestKeys, found := m.engineToRequestKeys.Get(key)
 		if !found {
-			traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
 			return nil
 		}
 
-		for _, rk := range rks {
-			m.evictPodsFromRequestKey(rk, key, entries, traceLogger)
+		for _, requestKey := range requestKeys {
+			m.evictPodsFromRequestKey(requestKey, entries)
 		}
-
-		m.mu.Lock()
-		allEmpty := true
-		for _, rk := range rks {
-			if pc, found := m.data.Get(rk); found && pc != nil && pc.cache.Len() > 0 {
-				allEmpty = false
-				break
+		for _, requestKey := range requestKeys {
+			if pc, found := m.data.Get(requestKey); found && pc != nil && pc.cache.Len() > 0 {
+				return nil
 			}
 		}
-		if allEmpty {
-			m.engineToRequestKeys.Remove(key)
-		}
-		m.mu.Unlock()
-		return nil
+		m.engineToRequestKeys.Remove(key)
 	case RequestKey:
-		m.evictPodsFromRequestKey(key, EmptyBlockHash, entries, traceLogger)
-		return nil
+		m.evictPodsFromRequestKey(key, entries)
 	default:
 		return fmt.Errorf("unknown key type: %d", keyType)
 	}
+	return nil
 }
 
 // evictPodsFromRequestKey removes the given pod entries from a single request key's cache.
 // If the cache becomes empty, the request key is removed from the index.
-func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, entries []PodEntry, traceLogger logr.Logger) {
+func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey BlockHash, entries []PodEntry) {
 	podCache, found := m.data.Get(requestKey)
 	if !found || podCache == nil {
-		traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
 		return
 	}
 
 	podCache.mu.Lock()
+	defer podCache.mu.Unlock()
 	for _, entry := range entries {
 		podCache.cache.Remove(entry)
 	}
-
-	isEmpty := podCache.cache.Len() == 0
-	podCache.mu.Unlock()
-
-	traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
-
-	if !isEmpty {
-		return
-	}
-
-	// Remove key from main cache if empty.
-	// Re-fetch and hold the lock through removal to prevent racing with Add.
-	currentCache, stillExists := m.data.Get(requestKey)
-	if !stillExists || currentCache == nil {
-		return
-	}
-
-	currentCache.mu.Lock()
-	if currentCache.cache.Len() == 0 {
+	if podCache.cache.Len() == 0 {
 		m.data.Remove(requestKey)
-		traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
 	}
-	currentCache.mu.Unlock()
 }
 
 // Clear removes every entry for the pod from the index, across all device tiers.
-// O(N) over the index, but Clear is rare and off the Lookup/Add hot path. Reuses
-// evictPodsFromRequestKey for race-safe removal, and holds no global lock — only
-// each PodCache's mu, briefly — so it does not stall Lookup.
+// Clear holds mu for one request key at a time so other writers can run between keys.
 //
 // The engineKey->requestKey mapping (engineToRequestKeys) is intentionally left
 // untouched: it is LRU-bounded, self-heals when the pod re-Adds the same prefixes,
@@ -319,28 +257,30 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Clear")
 
 	for _, requestKey := range m.data.Keys() {
-		// Peek so a clear does not promote LRU recency on keys it scans.
-		podCache, found := m.data.Peek(requestKey)
-		if !found || podCache == nil {
-			continue
-		}
-
-		podCache.mu.Lock()
-		var matched []PodEntry
-		for _, entry := range podCache.cache.Keys() {
-			if entry.PodIdentifier == podIdentifier {
-				matched = append(matched, entry)
-			}
-		}
-		podCache.mu.Unlock()
-
-		if len(matched) > 0 {
-			m.evictPodsFromRequestKey(requestKey, EmptyBlockHash, matched, traceLogger)
-		}
+		m.mu.Lock()
+		m.clearPodFromRequestKey(requestKey, podIdentifier)
+		m.mu.Unlock()
 	}
 
 	traceLogger.Info("cleared pod from index", "pod", podIdentifier)
 	return nil
+}
+
+func (m *InMemoryIndex) clearPodFromRequestKey(requestKey BlockHash, podIdentifier string) {
+	podCache, found := m.data.Peek(requestKey)
+	if !found || podCache == nil {
+		return
+	}
+
+	var matched []PodEntry
+	for _, entry := range podCache.cache.Keys() {
+		if entry.PodIdentifier == podIdentifier {
+			matched = append(matched, entry)
+		}
+	}
+	if len(matched) > 0 {
+		m.evictPodsFromRequestKey(requestKey, matched)
+	}
 }
 
 // GetRequestKey returns the last request key (highest index in the chain) associated with the given engineKey.
