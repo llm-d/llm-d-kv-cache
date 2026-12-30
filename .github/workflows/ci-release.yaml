@@ -15,6 +15,11 @@ permissions:
 
 jobs:
   docker-build-and-push:
+    # A `kvpoold-v<version>` tag belongs to ci-release-kvpoold.yaml. A release
+    # published from it, or a manual dispatch on it, would otherwise publish
+    # the repository's image under that tag, and under `latest`. Both set
+    # `github.ref` to `refs/tags/<tag>`.
+    if: ${{ !startsWith(github.ref, 'refs/tags/kvpoold-v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
