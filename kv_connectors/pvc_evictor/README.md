@@ -214,6 +214,8 @@ Crawlers discover `.bin` files under the flat layout used by llmd_fs_backend (v0
 
 Base fingerprint dirs (`<model>_<digest>/` with `config.json` only) are not scanned for `.bin` files.
 
+With storage events on, the deleter reads the model name of a `BlockRemoved` event from that `config.json`. When the file is missing or its read hangs, blocks are still deleted. Their events are kept, up to 100,000 per model, and sent once the name is known, except for blocks that have been stored again.
+
 ## Development and tests
 
 ```bash
