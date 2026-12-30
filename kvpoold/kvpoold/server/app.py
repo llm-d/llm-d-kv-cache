@@ -235,11 +235,20 @@ class KVPooldServer:
             logger.exception("The sweep failed")
 
     def _probe_all(self, now: float) -> None:
-        """Probe each attached scheduler. One whose connection is gone for
-        ``PROBES_MISSED_LIMIT`` probes in a row is moved to ``departed``."""
+        """Probe each attached scheduler that holds a commit, a load or a store. One
+        whose connection is gone for ``PROBES_MISSED_LIMIT`` probes in a row is moved
+        to ``departed``.
+
+        A scheduler that holds nothing is not probed. Detection only frees an
+        engine's records sooner, and it has none. A probe is a message the client
+        reads only when vLLM calls it, which an idle engine never does: unread probes
+        would fill its socket's receive queue, and once it is full libzmq stops
+        reading the connection, so the server's heartbeats go unanswered and it
+        closes the connection. A scheduler that holds records is mid-request, so it
+        reads its socket every step."""
         for identity, client_id in list(self._client_id_by_identity.items()):
             client = self.clients.get(client_id)
-            if client is None:
+            if client is None or client.is_empty:
                 continue
             sent = self._send_to(identity, Probe())
             if sent is None:
