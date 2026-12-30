@@ -70,8 +70,8 @@ def test_every_filesystem_call_is_watched_and_a_finished_sweep_is_progress(tmp_p
                 followed.append(self.path)
             return self._type(lambda: self.entry.is_dir(follow_symlinks=follow_symlinks))
 
-        def is_file(self):
-            return self._type(self.entry.is_file)
+        def is_file(self, follow_symlinks=True):
+            return self._type(lambda: self.entry.is_file(follow_symlinks=follow_symlinks))
 
     class Entries:
         def __init__(self, path):
@@ -97,7 +97,7 @@ def test_every_filesystem_call_is_watched_and_a_finished_sweep_is_progress(tmp_p
     recording_os = types.SimpleNamespace(
         DirEntry=os.DirEntry,
         scandir=Entries,
-        stat=lambda p: on_call("stat", p) or os.stat(p),
+        lstat=lambda p: on_call("lstat", p) or os.lstat(p),
         path=types.SimpleNamespace(exists=lambda p: on_call("exists", p) or os.path.exists(p)),
     )
     monkeypatch.setattr(crawler, "os", recording_os)
@@ -110,7 +110,7 @@ def test_every_filesystem_call_is_watched_and_a_finished_sweep_is_progress(tmp_p
     )
 
     assert unwatched == [] and followed == []
-    assert calls == {"exists", "scandir", "next", "type", "stat"}
+    assert calls == {"exists", "scandir", "next", "type", "lstat"}
     assert files.get_nowait() == path
     assert progress == {0} and watch.progress() == 1
 

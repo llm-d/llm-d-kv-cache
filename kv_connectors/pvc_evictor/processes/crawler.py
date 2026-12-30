@@ -5,6 +5,8 @@ import logging
 import multiprocessing
 import os
 import queue
+import re
+import stat
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -30,6 +32,11 @@ QUEUE_PUT_TIMEOUT_SECONDS = 0.1  # Timeout for non-blocking queue put
 RESCAN_DELAY_MIN_SECONDS = 1.0  # Wait between sweeps that queued files
 RESCAN_DELAY_MAX_SECONDS = 60.0  # Cap for the backoff after sweeps that queued nothing
 RESCAN_DELAY_DELETING_MAX_SECONDS = 5.0  # Lower cap while deletion is on: hot files cool down
+
+# Compiled patterns for strict hex validation and width-independent rank discovery
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+_RANK_DIR_RE = re.compile(r"^.+_r[0-9]+$")
+_LEGACY_RANK_DIR_RE = re.compile(r"^rank_[0-9]+$")
 
 
 def next_rescan_delay(previous_delay: float, queued_this_sweep: int, deleting: bool = False) -> float:
@@ -60,15 +67,15 @@ def wait_before_rescan(delay: float, deletion_event, shutdown_event, was_deletin
         shutdown_event.wait(min(remaining, 0.5))
 
 
-def safe_scandir(path: str, op_watch: OpWatch | None = None, follow_symlinks: bool = True) -> Iterator[os.DirEntry]:
+def safe_scandir(path: str, op_watch: OpWatch | None = None) -> Iterator[os.DirEntry]:
     """
     Safely scan a directory, handling filesystem errors.
 
     Yields directory entries, or nothing when the directory cannot be opened.
     This reduces exception handling duplication while maintaining streaming behavior.
     Opening it and each step to the next entry are recorded on op_watch (if provided).
-    Such a step also asks for the type of the entry, so pass follow_symlinks as in the
-    is_dir() that the caller uses.
+    Such a step also asks for the type of the entry, which takes a stat on some
+    filesystems; the entry keeps the answer for the caller's is_dir().
     """
     try:
         entries = watched(op_watch, path, os.scandir)
@@ -79,8 +86,7 @@ def safe_scandir(path: str, op_watch: OpWatch | None = None, follow_symlinks: bo
         entry = next(entries, None)
         if entry is not None:
             with contextlib.suppress(OSError):
-                # takes a stat on some filesystems; the entry keeps the answer
-                entry.is_dir(follow_symlinks=follow_symlinks)
+                entry.is_dir(follow_symlinks=False)
         return entry
 
     with entries:
@@ -89,11 +95,10 @@ def safe_scandir(path: str, op_watch: OpWatch | None = None, follow_symlinks: bo
 
 
 def hex_to_int(hex_str: str) -> int | None:
-    """Convert hex string to integer."""
-    try:
-        return int(hex_str, 16)
-    except (ValueError, TypeError):
+    """Convert a plain hexadecimal string to integer."""
+    if not isinstance(hex_str, str) or not _HEX_RE.fullmatch(hex_str):
         return None
+    return int(hex_str, 16)
 
 
 def get_hex_modulo_ranges(num_processes: int = 8) -> list[tuple[int, int]]:
@@ -136,27 +141,45 @@ def _iter_rank_dirs(cache_path: Path, op_watch: OpWatch | None = None) -> Iterat
     - New layout: <root>/<safe_model_name>_<sha256>_r<rank>/<hhh>/
     - Old layout: <root>/<model>/.../rank_<rank>/<dtype>/<hhh>/
     """
-    stack: list[str] = [str(cache_path)]
+    # Stack entries are (dir_path, mode):
+    # - "prefix": ordinary directory prefix; traverse all non-symlink subdirs.
+    # - "rank": already yielded as a candidate rank/dtype dir; skip plain-hex
+    #   bucket subdirs so off-shard buckets are never opened, while still
+    #   traversing non-hex subdirs (e.g. extra_r1/nested/...).
+    # - "legacy_rank": inside rank_<digits>/; immediate subdirs are compatibility
+    #   <dtype> rank dirs (including hex names like bf16), while non-hex subdirs
+    #   are also traversed as "rank" so rank_0/nested/... is discovered.
+    stack: list[tuple[str, str]] = [(str(cache_path), "prefix")]
     while stack:
-        current = stack.pop()
-        for entry in safe_scandir(current, op_watch, follow_symlinks=False):
+        current, mode = stack.pop()
+        for entry in safe_scandir(current, op_watch):
             # follow_symlinks=False: avoid unbounded recursion if a symlink
             # cycle is present under the cache root.
             if not entry.is_dir(follow_symlinks=False):
                 continue
 
-            # Detect if this directory directly contains valid first-level hex buckets.
-            # We check if any of its subdirectories are valid hex buckets (e.g., len 2, 3, or 4).
-            is_hex_parent = False
-            for sub_entry in safe_scandir(entry.path, op_watch):
-                if sub_entry.is_dir() and len(sub_entry.name) in (2, 3, 4) and hex_to_int(sub_entry.name) is not None:
-                    is_hex_parent = True
-                    break
+            if mode == "legacy_rank":
+                if _LEGACY_RANK_DIR_RE.fullmatch(entry.name):
+                    stack.append((entry.path, "legacy_rank"))
+                elif _RANK_DIR_RE.fullmatch(entry.name):
+                    yield entry
+                    stack.append((entry.path, "rank"))
+                else:
+                    yield entry
+                    if not _HEX_RE.fullmatch(entry.name):
+                        stack.append((entry.path, "rank"))
+                continue
 
-            if is_hex_parent:
+            if mode == "rank" and _HEX_RE.fullmatch(entry.name):
+                continue
+
+            if _RANK_DIR_RE.fullmatch(entry.name):
                 yield entry
+                stack.append((entry.path, "rank"))
+            elif _LEGACY_RANK_DIR_RE.fullmatch(entry.name):
+                stack.append((entry.path, "legacy_rank"))
             else:
-                stack.append(entry.path)
+                stack.append((entry.path, "prefix"))
 
 
 def is_dir_empty(dir_path: str) -> bool:
@@ -188,7 +211,7 @@ def queue_folder(
     """
     if min_age_seconds > 0.0:
         try:
-            if time.time() - watched(op_watch, folder_path, os.stat).st_mtime < min_age_seconds:
+            if time.time() - watched(op_watch, folder_path, os.lstat).st_mtime < min_age_seconds:
                 return
         except OSError:
             # Vanished or unreadable - nothing to clean up.
@@ -241,12 +264,12 @@ def stream_cache_files_with_mapper(
             queue_folder(rank_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds, op_watch)
             continue
 
-        has_hex3_dirs = False
+        has_rank_entries = False
         # Iterate first-level hex buckets (hex_bucket_len hex chars).
         for hex3_dir in safe_scandir(rank_dir.path, op_watch):
-            if not hex3_dir.is_dir() or len(hex3_dir.name) != hex_bucket_len:
+            has_rank_entries = True
+            if not hex3_dir.is_dir(follow_symlinks=False) or len(hex3_dir.name) != hex_bucket_len:
                 continue
-            has_hex3_dirs = True
 
             # Apply hex modulo filtering before listing the bucket, so each crawler
             # only opens the buckets of its own shard.
@@ -265,13 +288,13 @@ def stream_cache_files_with_mapper(
             has_hex2_dirs = False
             # Iterate second-level buckets ({hh}_g{group_idx} or similar).
             for hex2_dir in safe_scandir(hex3_dir.path, op_watch):
-                if not hex2_dir.is_dir():
+                if not hex2_dir.is_dir(follow_symlinks=False):
                     continue
                 has_hex2_dirs = True
 
                 has_bin_files = False
                 for bin_file_entry in safe_scandir(hex2_dir.path, op_watch):
-                    if bin_file_entry.is_file() and bin_file_entry.name.endswith(".bin"):
+                    if bin_file_entry.is_file(follow_symlinks=False) and bin_file_entry.name.endswith(".bin"):
                         has_bin_files = True
                         yield Path(bin_file_entry.path)
 
@@ -283,7 +306,7 @@ def stream_cache_files_with_mapper(
             if not has_hex2_dirs:
                 queue_folder(hex3_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds, op_watch)
 
-        if not has_hex3_dirs:
+        if not has_rank_entries and watched(op_watch, rank_dir.path, is_dir_empty):
             queue_folder(rank_dir.path, folder_queue, on_empty_folder_discovered, dir_cleanup_ttl_seconds, op_watch)
 
 
@@ -435,7 +458,9 @@ def crawler_process(
                 # Note: relatime filesystem may not update atime on every access
                 # This can cause false positives (deleting "hot" files)
                 try:
-                    file_stat = watched(op_watch, str(file_path), os.stat)
+                    file_stat = watched(op_watch, str(file_path), os.lstat)
+                    if not stat.S_ISREG(file_stat.st_mode):
+                        continue
                     if is_recently_accessed(file_stat.st_atime, current_time, access_time_threshold_seconds):
                         # File was accessed recently - skip it
                         files_skipped += 1
