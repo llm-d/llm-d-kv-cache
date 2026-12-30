@@ -21,6 +21,8 @@ DEFAULT_STORAGE_EVENTS_ENDPOINT = ""
 DEFAULT_ENABLE_DIR_CLEANUP = True
 DEFAULT_DIR_CLEANUP_TTL_SECONDS = 120.0
 DEFAULT_DELETER_STALL_TIMEOUT_SECONDS = 300.0
+DEFAULT_ENABLE_TMP_CLEANUP = False
+DEFAULT_TMP_FILE_MIN_AGE_MINUTES = 1440.0
 
 
 @dataclass
@@ -48,6 +50,13 @@ class Config:
     dir_cleanup_ttl_seconds: float = DEFAULT_DIR_CLEANUP_TTL_SECONDS
     # Replace the deleter once when one stat or unlink runs longer than this; 0 disables (default: 300s)
     deleter_stall_timeout_seconds: float = DEFAULT_DELETER_STALL_TIMEOUT_SECONDS
+    # Remove stale vLLM filesystem-tier temp files (<hash>.bin_<random>.tmp and
+    # .o_direct_probe_<random>.tmp). Off by default: an age check cannot prove the
+    # writer is gone, so an operator must opt in. See CONFIGURATION.md.
+    enable_tmp_cleanup: bool = DEFAULT_ENABLE_TMP_CLEANUP
+    # Minimum modification age before a temp file is considered abandoned
+    # (default: 1440.0 minutes = 24h). Must be > 0 when enable_tmp_cleanup is set.
+    tmp_file_min_age_minutes: float = DEFAULT_TMP_FILE_MIN_AGE_MINUTES
     # log_file_path: Optional file logging for persistent log storage and debugging
     log_file_path: str | None = None  # Optional file path to write logs to (default: None, stdout only)
     storage_events_endpoint: str = ""  # Storage events publisher endpoint
@@ -71,7 +80,21 @@ class Config:
             "enable_dir_cleanup": self.enable_dir_cleanup,
             "dir_cleanup_ttl_seconds": self.dir_cleanup_ttl_seconds,
             "deleter_stall_timeout_seconds": self.deleter_stall_timeout_seconds,
+            "enable_tmp_cleanup": self.enable_tmp_cleanup,
+            "tmp_file_min_age_minutes": self.tmp_file_min_age_minutes,
         }
+
+    def validate(self) -> None:
+        """Raise ValueError if the configuration is internally inconsistent.
+
+        Only checks that cannot be expressed by the types themselves live here.
+        """
+        if self.enable_tmp_cleanup and self.tmp_file_min_age_minutes <= 0:
+            raise ValueError(
+                "TMP_FILE_MIN_AGE_MINUTES must be greater than 0 when ENABLE_TMP_CLEANUP is true "
+                f"(got {self.tmp_file_min_age_minutes}). A non-positive age would delete temp files "
+                "that a live writer is still using."
+            )
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -101,5 +124,9 @@ class Config:
             dir_cleanup_ttl_seconds=float(os.getenv("DIR_CLEANUP_TTL_SECONDS", str(DEFAULT_DIR_CLEANUP_TTL_SECONDS))),
             deleter_stall_timeout_seconds=float(
                 os.getenv("DELETER_STALL_TIMEOUT_SECONDS", str(DEFAULT_DELETER_STALL_TIMEOUT_SECONDS))
+            ),
+            enable_tmp_cleanup=os.getenv("ENABLE_TMP_CLEANUP", str(DEFAULT_ENABLE_TMP_CLEANUP)).lower() == "true",
+            tmp_file_min_age_minutes=float(
+                os.getenv("TMP_FILE_MIN_AGE_MINUTES", str(DEFAULT_TMP_FILE_MIN_AGE_MINUTES))
             ),
         )
