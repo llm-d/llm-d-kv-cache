@@ -60,7 +60,7 @@ The pool and its region exist from the server's start, so a GPU worker or the en
 - an `Attach` of another protocol version;
 - an `Attach` whose `kv_bytes_per_chunk` differs from the region's (the server's `--kv-bytes-per-chunk`), since every engine copies with the chunk size it sends.
 
-Every other `Attach` is answered with the region.
+Every other `Attach` is answered with the region. While the server drains, `Attach` is answered `Draining` instead: the server is stopping and takes no new attachments.
 
 `ShmFileRegion`, the region in `AttachOk`, is a msgpack map with a `type` entry holding `ShmFileRegion`, and `region_id`, `num_chunks`, `kv_bytes_per_chunk` and `segments`: one `(path, offset, length)` per segment file, in region order.
 

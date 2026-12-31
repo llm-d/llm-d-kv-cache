@@ -20,7 +20,9 @@ dropped: the engine serves without the pool rather than wait on a timeout.
 
 A socket monitor reports when an established connection drops: the server
 closed its socket, its process exited, or the heartbeat timed out. ``lost()`` is
-True from then on, and a blocking ``call`` stops waiting at once.
+True from then on for that session, and a blocking ``call`` stops waiting at
+once. The client then opens a new session to the same address and attaches again
+on it.
 """
 
 import itertools
@@ -81,8 +83,8 @@ class Session:
 
     def lost(self) -> bool:
         """Whether an established connection to the server has dropped. Does not
-        block. Once True, it stays True: a server that comes back is a new pool, so
-        the engine does not resume with it."""
+        block. Once True, it stays True for this session: the client opens a new
+        session and attaches again on it."""
         while not self._lost and self._monitor.poll(0, zmq.POLLIN):
             if recv_monitor_message(self._monitor)["event"] == zmq.EVENT_DISCONNECTED:
                 self._lost = True
@@ -90,6 +92,8 @@ class Session:
 
     def connected(self, timeout_ms: int = 0) -> bool:
         """Whether a pool server is connected, waiting up to ``timeout_ms`` for one."""
+        if self._dealer.closed:
+            return False
         return bool(self._dealer.poll(timeout_ms, zmq.POLLOUT))
 
     def call(self, request_type: type, timeout_ms: int, **fields: Any) -> tuple[int, FromServer | None]:
@@ -181,8 +185,10 @@ class Session:
         if not self._send(notice):
             logger.debug("Dropped %s: no pool server is connected", type(notice).__name__)
 
-    def close(self) -> None:
-        """Close the connection, after up to ``LEAVE_FLUSH_MS`` for queued messages to go out."""
+    def close(self, *, linger_ms: int = LEAVE_FLUSH_MS) -> None:
+        """Close the connection, after up to ``linger_ms`` for queued messages to
+        go out. A lost connection flushes nothing, and the close still returns
+        within ``linger_ms``."""
         self._deadlines.clear()
         self._replies.clear()
         self._reclaims.clear()
@@ -190,7 +196,7 @@ class Session:
             return
         self._dealer.disable_monitor()
         self._monitor.close(linger=0)
-        self._dealer.close(linger=LEAVE_FLUSH_MS)
+        self._dealer.close(linger=linger_ms)
         self._context.term()
 
     def _drain(self) -> None:

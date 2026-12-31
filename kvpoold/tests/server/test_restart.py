@@ -17,10 +17,13 @@ start restores the records and keeps the region. Any other start is empty, with
 a new region."""
 
 import os
+import time
 
+import msgspec
 import pytest
 
-from kvpoold.api.v1 import PrepareStore, StoreSpec
+from kvpoold.api.v1 import CompletedTransfer, PrepareStore, StoreSpec
+from kvpoold.client import KVPooldClient
 from kvpoold.server.pool import Pool
 from kvpoold.server.region import REGION_FILE_NAME
 from kvpoold.server.snapshot import SNAPSHOT_FILE_NAME, Snapshot
@@ -420,3 +423,153 @@ def test_a_failed_save_leaves_the_next_start_empty(start_tier, processes, monkey
 
     again = start_tier()
     assert again.server.region.region_id != region.region_id
+
+
+# --- Re-attach --------------------------------------------------------------------
+
+
+def wait_until_attached(client: KVPooldClient, timeout_s: float = 5.0) -> None:
+    """Run step boundaries until the client has attached again, or fail."""
+    deadline = time.monotonic() + timeout_s
+    while not client.attached and time.monotonic() < deadline:
+        client.end_step([])
+        time.sleep(0.01)
+    assert client.attached
+
+
+def engine_client(address: str, client_id: str = "engine-b") -> KVPooldClient:
+    return KVPooldClient(
+        address,
+        client_id,
+        KV_BYTES_PER_CHUNK,
+        attach_timeout_ms=2000,
+        call_timeout_ms=200,
+        submit_timeout_ms=2000,
+    )
+
+
+def test_a_client_reattaches_after_a_clean_restart_and_loads_the_same_chunks(start_tier, processes):
+    """The server restarts on the same region; a client of an engine that kept
+    running attaches again, and a key stored before the restart loads from the
+    same chunk."""
+    tier = start_tier()
+    scheduler = attach_scheduler(processes, tier.address, "engine-a", with_worker=True)
+    stored = store(scheduler, "r1", [0])
+
+    client = engine_client(tier.address)
+    assert client.attach(rank=None) is not None
+    old_session = client._session
+    tier.stop()
+    assert client.lookup("r2", key(0)) == "miss"  # the call notices the drop
+    assert not client.attached
+    assert client._session is not old_session
+
+    again = start_tier()
+    wait_until_attached(client)
+    assert client.attached
+    assert client.session_id.encode() in again.server._client_id_by_identity
+    assert client.lookup("r2", key(0)) == "retry"
+    time.sleep(0.05)
+    assert client.lookup("r2", key(0)) == "hit_pending"
+    assert client.commit_hits("r2", [key(0)])
+    time.sleep(0.05)
+    assert client.lookup("r2", key(0)) == "hit"
+    assert client.prepare_load("r2", [key(0)], [None]) == stored.chunk_ids
+    client.complete_transfers([("r2", CompletedTransfer(keys=[key(0)], store=False, success=True))])
+    client.request_finished("r2")
+    barrier(scheduler)
+    assert stats(again.server.pool, again.server.pool.clients["engine-b"])["client_pins"] == 0
+    check(again.server.pool)
+    client.close()
+
+
+def test_completions_of_copies_started_before_the_restart_are_ignored(start_tier, processes, server_clock):
+    """A copy in flight at the stop is covered by the snapshot's restored
+    records. The engine reports it after the re-attach, under a call id its new
+    client does not know, and the server frees nothing twice."""
+    tier = start_tier()
+    scheduler = attach_scheduler(processes, tier.address, "engine-a", with_worker=True)
+    store(scheduler, "r1", [0])
+    committed = commit(scheduler, "r2", [0])
+    assert committed is not None
+    barrier(scheduler)
+    tier.stop()
+
+    again = start_tier()
+    client = engine_client(tier.address, "engine-a")
+    assert client.attach(rank=None) is not None
+    # The completion names the old commit. The server restored it as a departed
+    # client's records, so it releases nothing there: the new session holds none.
+    client.complete_transfers([("r2", CompletedTransfer(keys=[key(0)], store=False, success=True))])
+    barrier(scheduler)
+    assert stats(again.server.pool, again.server.pool.clients["engine-a"])["client_pins"] == 0
+    [restored] = again.server.pool.departed
+    assert stats(again.server.pool, restored)["num_pinned_chunks"] == 1
+    assert committed.call_id not in again.server.pool.clients["engine-a"].loads
+    check(again.server.pool)
+
+    server_clock.advance(again.server.config.transfer_timeout_seconds)
+    barrier(scheduler)
+    assert again.server.pool.departed == []
+    assert stats(again.server.pool, again.server.pool.clients["engine-a"])["num_pinned_chunks"] == 0
+    check(again.server.pool)
+    client.close()
+
+
+def test_a_snapshot_from_another_vllm_starts_a_new_region(start_tier, processes, caplog):
+    """The records and the region split are vLLM internals, so a snapshot is
+    used only by the vLLM that wrote it."""
+    tier = start_tier()
+    store(attach_scheduler(processes, tier.address, "engine-a", with_worker=True), "r1", [0])
+    region = tier.server.region
+    tier.stop()
+
+    path = os.path.join(tier.server.config.region_dir, SNAPSHOT_FILE_NAME)
+    snapshot = Snapshot.load(tier.server.config.region_dir)
+    assert snapshot is not None
+    with open(path, "wb") as f:
+        f.write(msgspec.msgpack.encode(msgspec.structs.replace(snapshot, vllm_version="0.0.0")))
+
+    caplog.clear()
+    again = start_tier()
+    assert again.server.region.region_id != region.region_id
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("0.0.0" in message for message in warnings), warnings
+
+
+def test_a_snapshot_with_another_segment_count_starts_a_new_region(start_tier, processes, caplog):
+    tier = start_tier()
+    store(attach_scheduler(processes, tier.address, "engine-a", with_worker=True), "r1", [0])
+    region = tier.server.region
+    tier.stop()
+
+    path = os.path.join(tier.server.config.region_dir, SNAPSHOT_FILE_NAME)
+    snapshot = Snapshot.load(tier.server.config.region_dir)
+    assert snapshot is not None
+    with open(path, "wb") as f:
+        f.write(msgspec.msgpack.encode(msgspec.structs.replace(snapshot, num_segments=1)))
+
+    caplog.clear()
+    again = start_tier()
+    assert again.server.region.region_id != region.region_id
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("segments" in message for message in warnings), warnings
+
+
+def test_a_region_check_oserror_starts_a_new_region(start_tier, processes, monkeypatch, caplog):
+    """A region file that cannot be stat'ed is a region this start cannot use,
+    not a bug: it starts empty. Other exceptions still propagate."""
+    tier = start_tier()
+    store(attach_scheduler(processes, tier.address, "engine-a", with_worker=True), "r1", [0])
+    region = tier.server.region
+    tier.stop()
+
+    def denied(self, region_dir, kv_bytes_per_chunk, num_chunks):
+        raise PermissionError("search permission denied")
+
+    monkeypatch.setattr(Snapshot, "check_region", denied)
+    caplog.clear()
+    again = start_tier()
+    assert again.server.region.region_id != region.region_id
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("search permission denied" in message for message in warnings), warnings

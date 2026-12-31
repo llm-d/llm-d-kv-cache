@@ -25,7 +25,8 @@ previous instance left if a snapshot from a clean stop describes it (see
 The region holds ``pool_bytes // kv_bytes_per_chunk`` chunks of the configured
 chunk size, and an attach with another chunk size is refused. The server binds
 its socket only after all of this, so engines cannot reach it before the pool
-exists. Engines that were running under an earlier region must be restarted.
+exists. Engines that were running under an earlier region do not attach to it:
+they serve without the pool until they restart.
 
 Stop: ``serve`` loops until it is told to stop, then drains the messages
 already queued and saves the snapshot. ``close`` closes the sockets; the
@@ -170,6 +171,13 @@ class KVPooldServer:
             return None
         try:
             snapshot.check_region(self.config.region_dir, self.config.kv_bytes_per_chunk, self.config.num_chunks)
+        except (SnapshotRefused, OSError) as refused:
+            # A region file that cannot be stat'ed (for example one in a
+            # directory without search permission) is a region this start
+            # cannot use, not a bug.
+            logger.warning("Starting with a new region: %s", refused)
+            return None
+        try:
             pool = Pool.from_snapshot(snapshot, self._clock(), **self._pool_args())
         except SnapshotRefused as refused:
             logger.warning("Starting with a new region: %s", refused)
@@ -386,7 +394,10 @@ class KVPooldServer:
             return
 
         if isinstance(message, Attach):
-            self._send_to(identity, self._on_attach(identity, message))
+            # A server that is stopping takes no new attachments, even though it
+            # still answers the messages queued before the drain.
+            reply = Draining(call_id=message.call_id) if self._draining else self._on_attach(identity, message)
+            self._send_to(identity, reply)
             return
 
         if self._draining and isinstance(message, Request):

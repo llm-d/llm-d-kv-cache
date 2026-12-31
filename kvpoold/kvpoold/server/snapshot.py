@@ -42,6 +42,8 @@ import logging
 import os
 
 import msgspec
+import vllm
+from vllm.v1.kv_offload.cpu.shared_offload_region import REGION_SEGMENTS
 
 from kvpoold.api.v1 import ShmFileRegion
 from kvpoold.server.region import REGION_FILE_NAME
@@ -50,6 +52,10 @@ logger = logging.getLogger(__name__)
 
 SNAPSHOT_FILE_NAME = "kvpoold.snapshot"
 _FILE_MODE = 0o600
+
+VLLM_VERSION = vllm.__version__
+"""The vLLM this server runs. The snapshot is usable only by the same vLLM:
+the region's segment split and the manager's records are vLLM internals."""
 
 
 class SnapshotRefused(Exception):
@@ -112,6 +118,12 @@ class Snapshot(msgspec.Struct, frozen=True):
     """Every chunk the cache policy holds, in its eviction order."""
     arc: ARCState | None = None
     """ARC's state; None for LRU, whose whole state is the chunks' order."""
+    vllm_version: str = ""
+    """The version of the vLLM that wrote it. Empty when unknown, which never
+    matches the server's vLLM, so such a snapshot is refused."""
+    num_segments: int = 0
+    """That vLLM's ``REGION_SEGMENTS``. 0 when unknown, so such a snapshot is
+    refused."""
 
     @property
     def region(self) -> ShmFileRegion:
@@ -172,7 +184,19 @@ class Snapshot(msgspec.Struct, frozen=True):
         region in ``region_dir``: the chunk count and size, and every segment is a
         region file of that directory, the file the snapshot names (same device
         and inode) with the recorded length. The first segment must be
-        ``<region_dir>/kvpoold.mmap``."""
+        ``<region_dir>/kvpoold.mmap``.
+
+        It also refuses a snapshot written by another vLLM, or by a vLLM that
+        splits the region into another number of segments: the records and the
+        segment split are vLLM internals, so the region is only readable by the
+        vLLM that wrote it."""
+        if self.vllm_version != VLLM_VERSION:
+            raise SnapshotRefused(
+                f"the snapshot was written by vLLM {self.vllm_version or 'unknown'}, "
+                f"not this server's vLLM {VLLM_VERSION}"
+            )
+        if self.num_segments != REGION_SEGMENTS:
+            raise SnapshotRefused(f"the snapshot has {self.num_segments} segments, not this vLLM's {REGION_SEGMENTS}")
         if self.num_chunks != num_chunks:
             raise SnapshotRefused(f"the snapshot has {self.num_chunks} chunks, not {num_chunks}")
         if self.kv_bytes_per_chunk != kv_bytes_per_chunk:

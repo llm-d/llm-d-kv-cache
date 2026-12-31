@@ -43,11 +43,19 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.kv_offload.cpu.shared_offload_region import REGION_SEGMENTS
 
 from kvpoold.api.v1 import OffloadKey, ShmFileRegion
 from kvpoold.api.v1 import StoreTrigger as APIStoreTrigger
 from kvpoold.server.clients import ClientContext, Commit, Load, Store
-from kvpoold.server.snapshot import ARCState, ChunkEntry, Segment, Snapshot, SnapshotRefused
+from kvpoold.server.snapshot import (
+    VLLM_VERSION,
+    ARCState,
+    ChunkEntry,
+    Segment,
+    Snapshot,
+    SnapshotRefused,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import OffloadingConnectorStats
@@ -393,6 +401,8 @@ class Pool:
             num_allocated_chunks=manager._num_allocated_chunks,
             chunks=[ChunkEntry(key=key, chunk_id=chunks[key].chunk_id, ref_cnt=chunks[key].ref_cnt) for key in order],
             arc=arc,
+            vllm_version=VLLM_VERSION,
+            num_segments=REGION_SEGMENTS,
         )
 
     @classmethod

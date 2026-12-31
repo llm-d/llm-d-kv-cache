@@ -15,9 +15,9 @@ metadata:
     app.kubernetes.io/name: kvpoold
     app.kubernetes.io/component: pool-server
 spec:
-  # A new server starts a new, empty pool, and the node's running engines
-  # serve without it, so a server is replaced only together with its engines:
-  # never roll it out automatically.
+  # A new server starts a new, empty pool unless a clean stop's snapshot
+  # restores the old one. In both cases a server is replaced only together
+  # with its engines: never roll it out automatically.
   updateStrategy:
     type: OnDelete
   selector:

@@ -12,7 +12,8 @@ What kvpoold uses from vLLM:
 
 | vLLM API | Used by | Why |
 |---|---|---|
-| `SharedOffloadRegion(..., mmap_path=..., registrar=...)`, `REGION_SEGMENTS` | server, adapter | The server creates the region's files under names it chooses, and server and engines split the region into the same segment files. A GPU worker passes its device runtime as the `registrar`, which pins the mapping for the GPU's copies. |
+| `SharedOffloadRegion(..., mmap_path=..., registrar=...)`, `REGION_SEGMENTS` | server, adapter | The server creates the region's files under names it chooses, and server and engines split the region into the same segment files. A GPU worker passes its device runtime as the `registrar`, which pins the mapping for the GPU's copies. The snapshot records the segment count and is refused by a vLLM that splits the region differently. |
+| `vllm.__version__` | server | The snapshot records it and is refused by another vLLM, whose manager internals and segment split may differ. |
 | `CPUOffloadingManager` | server | The pool's records, chunk allocation, eviction and cache policy, which it loads by name. |
 | `OffloadingManager`, `ReqContext`, `LookupResult`, `PrepareStoreOutput`, `CPULoadStoreSpec` | server, adapter | The manager interface the adapter implements and the server calls, and its types. vLLM makes a `ReqContext` for each call, so the server makes one for each manager call too, from the positions the client sent for the request. |
 | `StepEndContext`, `CompletedTransfer`, `StepResult` | adapter | `on_step_end`: the step's finished transfers, which the adapter sends to the server in one notice, and what it reports back. |

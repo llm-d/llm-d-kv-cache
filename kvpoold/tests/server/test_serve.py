@@ -331,3 +331,18 @@ def test_a_sweep_that_fails_does_not_stop_the_server(tier, engine, server_clock,
     monkeypatch.setattr(tier.server.pool, "sweep", fail)
     server_clock.advance(tier.server.config.lease_seconds)
     assert lookup(scheduler, "r1", 0) == "miss", "the server goes on serving"
+
+
+def test_a_draining_server_answers_attach_with_draining(tier, engine_process):
+    """A server that is stopping takes no new attachments, so a client does not
+    attach to a server that is about to go away."""
+    tier.stop_serving()
+    process = engine_process()
+    process.send(process.attach_message("engine-a", rank=None))
+    time.sleep(0.1)  # let the attach reach the server's socket
+    tier.server.drain()
+    reply = process.receive()
+    while isinstance(reply, Probe):
+        reply = process.receive()
+    assert reply == Draining(call_id=1)
+    assert "engine-a" not in tier.server.pool.clients

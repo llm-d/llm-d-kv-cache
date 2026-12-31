@@ -15,6 +15,7 @@
 """``KVPooldClient`` against a scripted pool server: a ROUTER that answers each request
 with what the test's handler returns and records every message it gets."""
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -85,6 +86,8 @@ def serve_everything(message: Request) -> FromServer:
 
 class FakeServer:
     def __init__(self, address: str) -> None:
+        self.address = address
+        """The endpoint this server is bound to."""
         self.handler: Callable[[Request], FromServer | None] = serve_everything
         """Returns the reply to a request, or None to leave it unanswered."""
         self.received: list[ToServer] = []
@@ -141,6 +144,7 @@ class FakeServer:
         self._stop.set()
         self._thread.join(timeout=5)
         self._ctx.destroy(linger=0)
+        self._router.close(linger=0)
 
 
 @pytest.fixture
@@ -153,6 +157,22 @@ def server(address):
     server = FakeServer(address)
     yield server
     server.close()
+
+
+@pytest.fixture
+def restartable_server(address):
+    """A scripted server the test may stop and start again on the same address,
+    as a restarted pool server on the same region directory does."""
+    running: list[FakeServer] = []
+
+    def start(**fields) -> FakeServer:
+        server = FakeServer(address)
+        running.append(server)
+        return server
+
+    yield start
+    for server in running:
+        server.close()
 
 
 @pytest.fixture
@@ -377,8 +397,7 @@ def test_a_commit_the_server_does_not_pin_is_refused_on_the_next_commit(server, 
     assert not scheduler.commit_hits("req-1", [KEY_A])
     assert scheduler.lookup("req-1", KEY_A) == "hit_pending"
     assert scheduler.attached
-    with pytest.raises(AssertionError, match="no pinned commit"):
-        scheduler.prepare_load("req-1", [KEY_A], [None])
+    assert scheduler.prepare_load("req-1", [KEY_A], [None]) is None
     # The server pinned nothing, so nothing is released.
     scheduler.end_step(["req-1"])
     scheduler.request_finished("req-1")
@@ -833,7 +852,9 @@ def test_a_client_whose_server_is_gone_misses_and_skips_stores_without_waiting(s
     assert time.monotonic() - start < 0.2  # the call timeout
 
 
-def test_a_detached_client_stays_detached_when_the_server_is_back(server, scheduler):
+def test_a_detached_client_reattaches_at_the_next_step_boundary(server, scheduler):
+    """UnknownClient detaches the client, which serves without the pool until
+    the step boundary at which it attaches again."""
     server.handler = lambda m: UnknownClient(call_id=m.call_id)
     scheduler.lookup("req-1", KEY_A)
     scheduler.end_step(["req-1"])
@@ -843,6 +864,10 @@ def test_a_detached_client_stays_detached_when_the_server_is_back(server, schedu
     assert scheduler.lookup("req-2", KEY_A) == "miss"
     assert scheduler.prepare_store("req-2", [KEY_A], [16], [0], "on_compute") is None
     assert len(server.of_type(Attach)) == 1
+
+    wait_until_attached(scheduler)
+    assert len(server.of_type(Attach)) == 2
+    assert scheduler.lookup("req-2", KEY_A) == "retry"
 
 
 def test_a_detached_client_drops_its_commits_without_releasing_them(server, scheduler):
@@ -861,6 +886,15 @@ def test_a_detached_client_drops_its_commits_without_releasing_them(server, sche
 # --- Close ------------------------------------------------------------------------
 
 
+def wait_until_attached(client: KVPooldClient, timeout_s: float = 5.0) -> None:
+    """Run step boundaries until the client has attached again, or fail."""
+    deadline = time.monotonic() + timeout_s
+    while not client.attached and time.monotonic() < deadline:
+        client.end_step([])
+        time.sleep(0.01)
+    assert client.attached
+
+
 def test_closing_an_attached_scheduler_sends_leave(server, scheduler):
     scheduler.close()
     assert len(server.of_type(Leave)) == 1
@@ -874,8 +908,12 @@ def test_closing_an_attached_scheduler_sends_leave(server, scheduler):
     ],
     ids=["unknown client", "no answer"],
 )
-def test_closing_a_detached_scheduler_still_sends_leave(server, make_client, answer, submit_timeout_ms):
-    # A request that timed out may have been served anyway; Leave releases what it took.
+def test_a_detach_sends_no_leave_and_close_sends_it_on_the_reattached_session(
+    server, make_client, answer, submit_timeout_ms
+):
+    """A detach sends no Leave, since the workers may still be copying into the
+    engine's chunks; the server holds the old session's records until the
+    transfer timeout. Close sends Leave on the re-attached session only."""
     client = make_client(submit_timeout_ms=submit_timeout_ms)
     assert client.attach(rank=None) == REGION
     server.handler = answer
@@ -885,8 +923,11 @@ def test_closing_a_detached_scheduler_still_sends_leave(server, make_client, ans
     settle(client, "req-1", KEY_A)
     assert not client.attached
 
-    client.close()
+    assert server.of_type(Leave) == []
 
+    server.handler = serve_everything
+    wait_until_attached(client)
+    client.close()
     assert len(server.of_type(Leave)) == 1
 
 
@@ -1084,3 +1125,394 @@ def test_a_store_that_waits_for_its_reply_returns_once_the_server_is_gone(server
     assert client.prepare_store("req-1", [KEY_A], [0], [0], "on_handoff", deferrable=False) is None
     assert time.monotonic() - start < 5
     assert not client.attached
+
+
+# --- Re-attach after a restart ---------------------------------------------------
+
+
+OTHER_REGION = ShmFileRegion(
+    region_id=b"other", num_chunks=4, kv_bytes_per_chunk=KV_BYTES_PER_CHUNK, segments=[("/x", 0, 4 << 20)]
+)
+
+
+def test_a_client_whose_server_restarts_reattaches_on_a_fresh_session(restartable_server):
+    """A clean restart keeps the region: the client attaches again at a step
+    boundary and the keys stored before the restart are hits."""
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server), "engine-a", KV_BYTES_PER_CHUNK, call_timeout_ms=200, submit_timeout_ms=2000
+    )
+    assert client.attach(rank=None) == REGION
+    old_session, old_session_id = client._session, client.session_id
+    assert settle_store(client, server, "req-1", KEY_A) == [0]
+    server.close()
+
+    # The next call notices the drop; the next step boundary opens a session to
+    # the address, which a restarted server binds again.
+    assert client.lookup("req-1", KEY_A) == "miss"
+    assert not client.attached
+    assert client._session is not old_session
+    assert old_session._context.closed
+    assert client.session_id != old_session_id
+
+    again = restartable_server()
+    wait_until_attached(client)
+    assert client.attached
+    assert client._session is not old_session
+    assert client.session_id != old_session_id
+    assert [a.session_id for a in again.of_type(Attach)] == [client.session_id]
+    assert client.lookup("req-2", KEY_A) == "retry"
+    assert settle(client, "req-2", KEY_A) == "hit_pending"
+    pin(client, "req-2", [KEY_A])
+    assert client.lookup("req-2", KEY_A) == "hit"
+    assert client.prepare_load("req-2", [KEY_A], [None]) == [0]
+    client.close()
+    assert len(again.of_type(Leave)) == 1
+
+
+def test_a_client_waits_without_blocking_while_the_server_is_down(restartable_server, monkeypatch):
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server), "engine-a", KV_BYTES_PER_CHUNK, call_timeout_ms=200, submit_timeout_ms=2000
+    )
+    assert client.attach(rank=None) == REGION
+    server.close()
+    assert client.lookup("req-1", KEY_A) == "miss"  # notices the drop
+
+    polls: list[int] = []
+    real_connected = Session.connected
+
+    def counted(self, timeout_ms: int = 0) -> bool:
+        polls.append(timeout_ms)
+        return real_connected(self, timeout_ms)
+
+    monkeypatch.setattr(Session, "connected", counted)
+    monkeypatch.setattr(client, "_reattach_not_before", 0.0)  # past the backoff
+    start = time.monotonic()
+    for _ in range(100):
+        client.end_step([])
+    assert time.monotonic() - start < 0.5, "a step does not wait for the server"
+    assert polls and set(polls) == {0}, "a step only polls the connection"
+    assert not client.attached
+
+    again = restartable_server()
+    wait_until_attached(client)
+    assert client.attached
+    assert [a.session_id for a in again.of_type(Attach)] == [client.session_id]
+
+
+def test_a_new_region_leaves_the_client_detached_for_good(restartable_server):
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server), "engine-a", KV_BYTES_PER_CHUNK, call_timeout_ms=200, submit_timeout_ms=2000
+    )
+    assert client.attach(rank=None) == REGION
+    server.close()
+    assert client.lookup("req-1", KEY_A) == "miss"  # notices the drop
+
+    again = restartable_server()
+    again.handler = lambda m: (
+        AttachOk(call_id=m.call_id, region=OTHER_REGION) if isinstance(m, Attach) else serve_everything(m)
+    )
+    for _ in range(500):
+        client.end_step([])
+        if again.of_type(Attach) and not client._waiting:
+            break
+        time.sleep(0.01)
+    assert not client.attached
+    assert not client._waiting, "the client gave up"
+    [attach] = again.of_type(Attach)
+    assert attach.session_id == client.session_id
+
+    # Nothing reaches that server, and close sends Leave for the attach it took.
+    assert client.lookup("req-1", KEY_A) == "miss"
+    assert client.commit_hits("req-1", [KEY_A]) is False
+    time.sleep(0.1)
+    assert again.sent(Lookup) == []
+    assert again.sent(CommitHits) == []
+    client.close()
+    assert len(again.of_type(Leave)) == 1
+
+
+def test_a_draining_server_answers_attach_with_draining_and_the_client_tries_again(restartable_server):
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server), "engine-a", KV_BYTES_PER_CHUNK, call_timeout_ms=200, submit_timeout_ms=2000
+    )
+    assert client.attach(rank=None) == REGION
+    old_session_id = client.session_id
+    server.close()
+    assert client.lookup("req-1", KEY_A) == "miss"  # notices the drop
+
+    draining = restartable_server()
+    draining.handler = lambda m: Draining(call_id=m.call_id)
+    for _ in range(500):
+        client.end_step([])
+        if draining.sent(Attach):
+            break
+        time.sleep(0.01)
+    [first] = draining.of_type(Attach)
+    assert first.session_id != old_session_id
+    assert not client.attached
+
+    # The draining answer starts a new session; once the server answers, the
+    # next step boundary attaches on it.
+    draining.handler = serve_everything
+    for _ in range(500):
+        client.end_step([])
+        if client.attached:
+            break
+        time.sleep(0.01)
+    assert client.attached
+    assert client.session_id != first.session_id
+    client.close()
+
+
+def test_unknown_client_makes_the_client_reattach(restartable_server):
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server), "engine-a", KV_BYTES_PER_CHUNK, call_timeout_ms=200, submit_timeout_ms=2000
+    )
+    assert client.attach(rank=None) == REGION
+    old_session = client._session
+    server.handler = lambda m: UnknownClient(call_id=m.call_id)
+    assert settle(client, "req-1", KEY_A) == "miss"
+    assert not client.attached
+    assert client._session is not old_session
+
+    server.handler = serve_everything
+    wait_until_attached(client)
+    assert client.attached
+    assert client._session is not old_session
+    client.close()
+
+
+def test_completions_reported_after_a_reattach_are_sent_without_a_call_id(restartable_server):
+    """vLLM may report a copy that started before the restart after the client
+    re-attached. The client holds no call for it, so the completion names none and
+    the server completes nothing."""
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server), "engine-a", KV_BYTES_PER_CHUNK, call_timeout_ms=200, submit_timeout_ms=2000
+    )
+    assert client.attach(rank=None) == REGION
+    server.close()
+    assert client.lookup("req-1", KEY_A) == "miss"
+
+    again = restartable_server()
+    wait_until_attached(client)
+    client.complete_transfers(
+        [
+            ("req-1", CompletedTransfer(keys=[KEY_A], store=False, success=True)),
+            ("req-1", CompletedTransfer(keys=[KEY_B], store=True, success=True)),
+        ]
+    )
+    [notice] = again.of_type(CompleteTransfers)
+    assert [transfer.call_id for transfer in notice.transfers] == [None, None]
+    client.close()
+
+
+def test_close_after_a_reattach_sends_one_leave_on_the_current_session(restartable_server):
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server), "engine-a", KV_BYTES_PER_CHUNK, call_timeout_ms=200, submit_timeout_ms=2000
+    )
+    assert client.attach(rank=None) == REGION
+    old_session = client._session
+    server.close()
+    assert client.lookup("req-1", KEY_A) == "miss"
+    again = restartable_server()
+    wait_until_attached(client)
+    assert client.attached
+    client.close()
+
+    assert len(again.of_type(Leave)) == 1
+    assert len(again.sent(Leave)) == 1, "nothing is sent on the closed session"
+    assert old_session._context.closed
+    client.close()  # idempotent
+
+
+def server_address(server: FakeServer) -> str:
+    """The address a scripted server is bound to."""
+    return server.address
+
+
+def settle_store(client: KVPooldClient, server: FakeServer, req_id: str, key: OffloadKey) -> list[int]:
+    """Store one key, waiting for the reply, and return its chunk ids."""
+    plan = client.prepare_store(req_id, [key], [0], [0], "on_compute")
+    assert plan is not None
+    assert plan.keys_to_store == [key]
+    client.complete_transfers([(req_id, CompletedTransfer(keys=[key], store=True, success=True))])
+    server.of_type(CompleteTransfers)
+    return plan.chunk_ids
+
+
+# --- Re-attach edge cases ---------------------------------------------------------
+
+
+def test_a_load_deferred_across_a_reattach_does_not_crash(restartable_server):
+    """A commit is pinned and vLLM defers its load. The server goes away, the
+    client detaches and re-attaches, and the deferred load finds no commit: it
+    must fail without an assertion so vLLM recomputes the tokens."""
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server), "engine-a", KV_BYTES_PER_CHUNK, call_timeout_ms=200, submit_timeout_ms=2000
+    )
+    assert client.attach(rank=None) == REGION
+    pin(client, "req-1", [KEY_A])
+    server.close()
+    assert client.lookup("req-1", KEY_A) == "miss"
+    assert not client.attached
+
+    again = restartable_server()
+    wait_until_attached(client)
+    assert client.attached
+    # The re-attach dropped the commit; the deferred load must not assert.
+    assert client.prepare_load("req-1", [KEY_A], [None]) is None
+    assert again.sent(PrepareLoad) == []
+
+
+def test_a_timed_out_stores_release_reaches_a_live_server_and_the_detach_sends_no_leave(server, make_client):
+    """A store that waits for its reply times out, queues Release, and detaches.
+    The session the detach closes flushes the Release, and sends no Leave: the
+    workers may still be copying into chunks the engine holds."""
+    client = make_client(call_timeout_ms=20)
+    assert client.attach(rank=None) == REGION
+    server.handler = lambda m: None if isinstance(m, PrepareStore) else serve_everything(m)
+    assert client.prepare_store("req-1", [KEY_A], [16], [0], "on_handoff", deferrable=False) is None
+    assert not client.attached
+    [store_sent] = server.of_type(PrepareStore)
+    [release] = server.of_type(Release)
+    assert release.call_id == store_sent.call_id
+    assert server.of_type(Leave) == []
+
+
+def test_a_reattach_does_not_block_end_step_when_the_server_never_answers(restartable_server):
+    """A server that accepts the connection and never answers the attach costs
+    end_step no wait: the Attach is submitted, and its reply is read later."""
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server),
+        "engine-a",
+        KV_BYTES_PER_CHUNK,
+        attach_timeout_ms=200,
+        call_timeout_ms=200,
+        submit_timeout_ms=2000,
+    )
+    assert client.attach(rank=None) == REGION
+    server.close()
+    assert client.lookup("req-1", KEY_A) == "miss"  # notices the drop
+
+    silent = restartable_server()
+    silent.handler = lambda m: None
+    start = time.monotonic()
+    for _ in range(100):
+        client.end_step([])
+    assert time.monotonic() - start < 0.5, "a step does not wait for the server"
+    assert not client.attached
+    # ZMQ reconnects on its own interval; once the connection is up, the first
+    # step boundary submits the attach without waiting, and the next reads it.
+    deadline = time.monotonic() + 5
+    while not silent.sent(Attach) and time.monotonic() < deadline:
+        client.end_step([])
+        time.sleep(0.01)
+    assert len(silent.sent(Attach)) == 1
+    assert client._reattach_call_id is not None
+
+    # Once it answers, a later step boundary reads the reply.
+    silent.handler = serve_everything
+    wait_until_attached(client)
+    assert client.attached
+    client.close()
+
+
+@pytest.fixture
+def capture_kvpoold_logs(caplog):
+    """caplog with its handler on the kvpoold logger only.
+
+    The adapter's logging setup sets ``propagate = False`` on that logger, so
+    its records do not reach caplog's root handler when the whole suite runs.
+    Attaching the handler to the logger catches them. pytest puts the same
+    handler on the root logger for each test phase, and the adapter's handler
+    passes each record on to the ``vllm`` logger, which may reach the root too.
+    So while the fixture holds the logger, caplog's handler is its only one and
+    it does not propagate, and each record is captured once.
+    """
+    logger = logging.getLogger("kvpoold")
+    handlers, propagate = logger.handlers[:], logger.propagate
+    logger.handlers = [caplog.handler]
+    logger.propagate = False
+    caplog.set_level("DEBUG", logger="kvpoold")
+    yield caplog
+    logger.handlers = handlers
+    logger.propagate = propagate
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda m: Refused(call_id=m.call_id, reason="not now") if isinstance(m, Attach) else None,
+        lambda m: Draining(call_id=m.call_id),
+        lambda m: None,
+        # Accepts every attach and forgets the client at its next request.
+        lambda m: (
+            AttachOk(call_id=m.call_id, region=REGION) if isinstance(m, Attach) else UnknownClient(call_id=m.call_id)
+        ),
+    ],
+    ids=["refused", "draining", "no answer", "drops the client at once"],
+)
+def test_reattach_attempts_come_one_interval_apart_and_log_at_debug(
+    restartable_server, capture_kvpoold_logs, monkeypatch, answer
+):
+    """Whatever a server does with the attach, the client tries again once per
+    ``REATTACH_INTERVAL_S``, not at every step. The detach logs one warning, and
+    the failed attempts log at debug."""
+    caplog = capture_kvpoold_logs
+    monkeypatch.setattr("kvpoold.client.client.REATTACH_INTERVAL_S", 0.1)
+    server = restartable_server()
+    client = KVPooldClient(
+        server_address(server),
+        "engine-a",
+        KV_BYTES_PER_CHUNK,
+        attach_timeout_ms=50,
+        call_timeout_ms=200,
+        submit_timeout_ms=50,
+    )
+    assert client.attach(rank=None) == REGION
+    server.close()
+    caplog.clear()
+    assert client.lookup("req-1", KEY_A) == "miss"  # notices the drop
+
+    again = restartable_server()
+    again.handler = answer
+    start = time.monotonic()
+    steps = 0
+    while time.monotonic() - start < 0.65:
+        if client.attached:
+            client.lookup(f"req-{steps}", KEY_A)
+        client.end_step([])
+        steps += 1
+        time.sleep(0.005)
+    attaches = len(again.of_type(Attach))
+    assert 2 <= attaches <= 7, f"{attaches} attaches in {steps} steps"
+    # Only detaches warn; a failed attempt logs at debug.
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings and all("does not know this engine, or is gone" in w for w in warnings), warnings
+    client.close()
+
+
+def test_a_scheduler_whose_first_attach_failed_never_attaches(server, make_client):
+    """The workers wait for the server as long as the scheduler, then serve
+    without it for good, so a scheduler whose first attach failed does not
+    attach once the server is back."""
+    client = make_client()
+    server.handler = lambda m: Draining(call_id=m.call_id)
+    assert client.attach(rank=None) is None
+
+    server.handler = serve_everything
+    client._reattach_not_before = 0.0  # past the backoff
+    for _ in range(50):
+        client.end_step([])
+        time.sleep(0.01)
+    assert not client.attached
+    assert len(server.of_type(Attach)) == 1

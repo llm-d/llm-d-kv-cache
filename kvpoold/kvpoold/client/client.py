@@ -40,11 +40,15 @@ A commit lives until the request loads it, or until the step in which vLLM stops
 keeping the request's plan live, whichever comes first.
 
 When the server does not answer or does not know this engine, the client
-detaches for good, and the engine serves without the pool.
+detaches, and the engine serves without the pool. A scheduler's client then
+attaches again at a step boundary once a server is back, as long as that server
+serves the region its workers mapped. An engine whose server comes back with a
+new region stays detached until it restarts.
 """
 
 import logging
 import secrets
+import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -90,6 +94,13 @@ DEFAULT_CALL_TIMEOUT_MS = 10000
 
 DEFAULT_SUBMIT_TIMEOUT_MS = 60_000
 """How long a request sent without waiting may stay unanswered before the client detaches."""
+
+REATTACH_INTERVAL_S = 5.0
+"""How long a detached scheduler waits before each attempt to attach again."""
+
+DETACH_FLUSH_MS = 100
+"""How long the session a detach closes may take to send what it queued, such as
+a timed-out store's ``Release``. Short, since the scheduler waits for it."""
 
 
 @dataclass(frozen=True)
@@ -232,9 +243,20 @@ class KVPooldClient:
         self._session = Session(address, self.session_id.encode())
         self._attached = False
         """Whether this is the engine's request connection and is attached now."""
+        self._region_id: bytes | None = None
+        """The region of the first accepted scheduler attach. A re-attach is
+        accepted only to the same region: the workers mapped its files."""
         self._must_leave = False
-        """Whether ``close`` sends ``Leave``: the request connection's attach was
-        accepted, even if the client detached since."""
+        """Whether ``close`` sends ``Leave``: the current session's scheduler
+        attach was accepted."""
+        self._waiting = False
+        """Whether the client is detached and tries to attach again. A scheduler
+        that is neither attached nor waiting has given up: its first attach
+        failed, or a server came back with another region."""
+        self._reattach_call_id: int | None = None
+        """The re-attach's submitted ``Attach``, until its reply is read."""
+        self._reattach_not_before = 0.0
+        """When the next re-attach attempt may start."""
         self._submissions: dict[int, _Submission] = {}
         """Submissions waiting for their reply, by call id."""
         self._lookups: dict[str, dict[OffloadKey, _Submission | LookupResult]] = {}
@@ -268,27 +290,87 @@ class KVPooldClient:
     def attach(self, rank: int | None) -> ShmFileRegion | None:
         """Attach to the server, and return the pool's region, or None if the server
         refuses or does not answer. A GPU worker passes its rank; the engine's request
-        connection passes None, and stays attached."""
-        # The call id is of no use here: a refused or unanswered attach holds nothing.
-        _, reply = self._session.call(
-            Attach,
-            timeout_ms=self._attach_timeout_ms,
-            version=PROTOCOL_VERSION,
-            client_id=self.client_id,
-            rank=rank,
-            kv_bytes_per_chunk=self.kv_bytes_per_chunk,
-            session_id=self.session_id,
-        )
+        connection passes None, and stays attached.
+
+        A scheduler whose first attach fails never attaches: its workers waited
+        for the server just as long and serve without it for good."""
+        _, reply = self._session.call(Attach, timeout_ms=self._attach_timeout_ms, **self._attach_fields(rank))
         if isinstance(reply, AttachOk):
-            self._attached = self._must_leave = rank is None
+            if rank is None and not self._accept_attach(reply.region):
+                return None
             return reply.region
-        if reply is None:
-            warn_without_pool(f"no answer from {self.address} within {self._attach_timeout_ms} ms")
-        elif isinstance(reply, Refused):
-            warn_without_pool(f"the pool server refused the attach: {reply.reason}")
-        else:
-            warn_without_pool(f"the pool server answered the attach with {type(reply).__name__}")
+        warn_without_pool(self._attach_failure(reply))
         return None
+
+    def _attach_fields(self, rank: int | None) -> dict:
+        return {
+            "version": PROTOCOL_VERSION,
+            "client_id": self.client_id,
+            "rank": rank,
+            "kv_bytes_per_chunk": self.kv_bytes_per_chunk,
+            "session_id": self.session_id,
+        }
+
+    def _attach_failure(self, reply: FromServer | None) -> str:
+        """Why an attach that got this reply failed."""
+        if reply is None:
+            return f"no answer from {self.address} within {self._attach_timeout_ms} ms"
+        if isinstance(reply, Refused):
+            return f"the pool server refused the attach: {reply.reason}"
+        return f"the pool server answered the attach with {type(reply).__name__}"
+
+    def _accept_attach(self, region: ShmFileRegion) -> bool:
+        """Record an accepted scheduler attach. Return whether the client is
+        attached: False for a server serving another region, which the workers
+        did not map."""
+        # The server accepted the attach on this session, so close() sends it
+        # Leave even when the client does not use the pool.
+        self._must_leave = True
+        self._waiting = False
+        if self._region_id is not None and region.region_id != self._region_id:
+            # Attaching would read and write files that hold no pool. Only a
+            # restart of the engine maps the new region.
+            logger.warning(
+                "Serving without the shared CPU pool: the pool server at %s serves another region, "
+                "so the engine must restart to use the pool",
+                self.address,
+            )
+            return False
+        self._region_id = region.region_id
+        self._attached = True
+        return True
+
+    def _step_reattach(self) -> None:
+        """At a step boundary: advance the re-attach, without waiting.
+
+        Every ``REATTACH_INTERVAL_S``, a detached client submits ``Attach``,
+        which is not sent while no server is connected, and reads the reply at a
+        later step boundary. The server binds its socket only after its pool
+        exists, so a connection means it can answer. A failed attempt opens a new
+        session for the next one."""
+        if not self._waiting:
+            return
+        if self._reattach_call_id is None:
+            if time.monotonic() >= self._reattach_not_before:
+                self._reattach_call_id = self._session.submit(
+                    Attach, self._attach_timeout_ms, **self._attach_fields(None)
+                )
+            return
+        if self._session.lost():
+            reason = "the connection to the pool server was lost"
+        else:
+            replies = self._session.take_replies()
+            if self._reattach_call_id not in replies:
+                return
+            reply = replies[self._reattach_call_id]
+            if isinstance(reply, AttachOk):
+                self._reattach_call_id = None
+                if self._accept_attach(reply.region):
+                    logger.info("Attached to the pool server again")
+                return
+            reason = self._attach_failure(reply)
+        logger.debug("Could not attach to the pool server again: %s", reason)
+        self._new_session()
 
     # --- Loads ------------------------------------------------------------------
 
@@ -378,13 +460,13 @@ class KVPooldClient:
         A ``PrepareLoad`` notice tells the server, which moves the keys' pins from
         the commit to the load.
 
-        Returns None if the client is detached: the server may no longer hold the
-        pins, so the chunks may hold other KV by now, and the load must fail.
+        Returns None if the client is detached, or if the request's commit is
+        gone (a re-attach dropped it): the server may no longer hold the pins, so
+        the chunks may hold other KV by now, and the load must fail.
         """
-        if not self._attached:
-            return None
         commit = self._commits.get(req_id)
-        assert commit is not None and commit.pinned, f"{req_id} has no pinned commit to load from"
+        if not self._attached or commit is None or not commit.pinned:
+            return None
         keys = list(keys)
         for key in keys:
             assert key in commit.to_load, f"{key!r} was not committed by {req_id}, or was loaded already"
@@ -412,12 +494,16 @@ class KVPooldClient:
         Dropping the commit then would make vLLM commit again in every step.
 
         Stores are kept. A store's reserved chunks wait for vLLM to offer the same
-        keys again in a later step, and only then does vLLM copy into them."""
+        keys again in a later step, and only then does vLLM copy into them.
+
+        Last, it may attach again. That is a step boundary, so the step either ran
+        attached throughout or not at all."""
         live = set(live_req_ids)
         for req_id, commit in list(self._commits.items()):
             waiting = commit.submission.reply is None
             if commit.loaded or commit.refused or (req_id not in live and not waiting):
                 self._drop_commit(req_id)
+        self._step_reattach()
 
     # --- Stores -----------------------------------------------------------------
 
@@ -575,14 +661,17 @@ class KVPooldClient:
     def close(self) -> None:
         """Close the connection. Call it only once the workers stopped copying.
 
-        A request connection whose attach was accepted first sends ``Leave``, even if
-        it detached since, so the server releases everything the engine holds,
-        including what a timed-out request took. A GPU worker sends nothing, since its ``Leave`` would release
-        the whole engine's state.
+        A request connection whose current session's attach was accepted first
+        sends ``Leave``, so the server releases everything the engine holds on
+        it. That includes a session that reached a server with another region,
+        which the client keeps but does not use. A session a detach closed sent
+        none (see ``_detach``). A GPU worker sends nothing, since its ``Leave``
+        would release the whole engine's state.
         """
         if self._must_leave:
             self._session.notify(Leave())
             self._attached = self._must_leave = False
+        self._waiting = False
         self._session.close()
 
     # --- Submissions and their release ---------------------------------------------
@@ -692,21 +781,49 @@ class KVPooldClient:
             self._session.notify(Release(call_id=call_id))
 
     def _detach(self) -> None:
-        """Detach for good, logging it once. Drops all state without releasing it:
-        ``Leave`` does that at close."""
+        """Detach, logging it once, and wait for a server to attach to again.
+
+        Drops all state without releasing it, and sends no ``Leave``: the
+        workers may still be copying into the chunks the engine holds, and
+        ``Leave`` would free them at once. The server finds the old session gone
+        and holds its records until the transfer timeout, or a restart keeps them
+        as restored records. A ``Release`` queued just before the detach, such as
+        a timed-out store's, still goes out."""
         self._submissions.clear()
         self._lookups.clear()
         self._commits.clear()
         self._stores.clear()
         self._requests_by_call.clear()
+        self._reclaimed.clear()
         self._hands_out.clear()
         self._loading.clear()
-        if self._attached:
+        was_attached = self._attached
+        self._attached = False
+        if was_attached:
             logger.warning(
                 "Serving without the shared CPU pool: the pool server did not answer, does not know this "
                 "engine, or is gone"
             )
-        self._attached = False
+        self._new_session()
+
+    def _new_session(self) -> None:
+        """Close the current session and open a fresh one to wait for a server.
+
+        The old session's loss is sticky, and its replies, reclaims and monitor
+        belong to a server that is gone. A fresh session also gets a new routing
+        id, so a server that still holds the old connection as half-open accepts
+        the new one.
+
+        The old session sends no ``Leave`` (see ``_detach``), and closes within
+        ``DETACH_FLUSH_MS``, which lets a queued ``Release`` reach a live server.
+        The next attempt comes ``REATTACH_INTERVAL_S`` later."""
+        self._must_leave = False
+        self._session.close(linger_ms=DETACH_FLUSH_MS)
+        self.session_id = secrets.token_hex(8)
+        self._session = Session(self.address, self.session_id.encode())
+        self._reattach_call_id = None
+        self._waiting = True
+        self._reattach_not_before = time.monotonic() + REATTACH_INTERVAL_S
 
 
 def warn_without_pool(reason: str) -> None:
