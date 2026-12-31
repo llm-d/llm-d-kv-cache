@@ -22,9 +22,13 @@ import time
 import signal
 
 from aiohttp import web
-from tokenizer_service.tokenizer import TokenizerService
-from tokenizer_service.renderer import RendererService
-from tokenizer_grpc_service import create_grpc_server
+from tokenizer_service.model_env import configure_modelscope_env
+
+configure_modelscope_env()
+
+from tokenizer_service.tokenizer import TokenizerService  # noqa: E402
+from tokenizer_service.renderer import RendererService  # noqa: E402
+from tokenizer_grpc_service import create_grpc_server  # noqa: E402
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 # Configure logging

@@ -24,6 +24,7 @@ from transformers.tokenization_utils_base import BatchEncoding
 from modelscope import snapshot_download
 from huggingface_hub import snapshot_download as hf_snapshot_download
 from .exceptions import TokenizerError, ModelDownloadError, TokenizationError
+from .model_env import MODEL_CACHE_ALLOW_PATTERNS, is_modelscope_enabled
 
 AnyTokenizer = Union[PreTrainedTokenizer, PreTrainedTokenizerFast]
 
@@ -76,7 +77,7 @@ class TokenizerService:
             return base_tokenizer
 
         # Determine download source: ModelScope (if USE_MODELSCOPE=true) or Hugging Face (default)
-        use_modelscope = os.getenv("USE_MODELSCOPE", "false").lower() == "true"
+        use_modelscope = is_modelscope_enabled()
 
         # Convert model identifier to local path (e.g., qwen/Qwen2-7B -> tokenizers/qwen/Qwen2-7B)
         org_name, model_name = model_identifier.split("/", 1)
@@ -120,15 +121,7 @@ class TokenizerService:
             snapshot_download(
                 model_identifier,
                 local_dir=local_model_path,
-                allow_patterns=[
-                    "tokenizer.json",
-                    "tokenizer_config.json",
-                    "special_tokens_map.json",
-                    "vocab.json",
-                    "merges.txt",
-                    "config.json",
-                    "generation_config.json",
-                ],
+                allow_patterns=list(MODEL_CACHE_ALLOW_PATTERNS),
             )
             logging.info(f"Successfully downloaded tokenizer to {local_model_path}")
         except Exception as e:
@@ -170,15 +163,7 @@ class TokenizerService:
             hf_snapshot_download(
                 model_identifier,
                 local_dir=local_model_path,
-                allow_patterns=[
-                    "tokenizer.json",
-                    "tokenizer_config.json",
-                    "special_tokens_map.json",
-                    "vocab.json",
-                    "merges.txt",
-                    "config.json",
-                    "generation_config.json",
-                ],
+                allow_patterns=list(MODEL_CACHE_ALLOW_PATTERNS),
             )
             logging.info(f"Successfully downloaded tokenizer to {local_model_path}")
         except Exception as e:
