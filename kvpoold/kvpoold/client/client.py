@@ -277,10 +277,10 @@ class KVPooldClient:
         """Requests with a load in progress, to the call id of the commit it loads
         from. The load's completion sends this call id. A request has at most one
         load at a time."""
-        self._hands_out: dict[int, set[OffloadKey]] = {}
-        """Stores the engine is copying, by call id, to the keys not yet completed. A
-        ``Reclaim`` for one of these is ignored, since a worker may still be writing
-        its chunks."""
+        self._hands_out: dict[int, tuple[str, set[OffloadKey]]] = {}
+        """Stores the engine is copying, by call id, to the request and the keys not
+        yet completed. A ``Reclaim`` for one of these is ignored, since a worker may
+        still be writing its chunks."""
 
     @property
     def attached(self) -> bool:
@@ -461,11 +461,16 @@ class KVPooldClient:
         the commit to the load.
 
         Returns None if the client is detached, or if the request's commit is
-        gone (a re-attach dropped it): the server may no longer hold the pins, so
-        the chunks may hold other KV by now, and the load must fail.
+        gone (a re-attach dropped it, or a ``Reclaim`` released it): the server may
+        no longer hold the pins, so the chunks may hold other KV by now, and the
+        load must fail.
         """
+        # A deferred load runs steps after its commit: apply a lost connection and
+        # the reclaims that arrived since, which may drop the commit.
+        if not self._ready():
+            return None
         commit = self._commits.get(req_id)
-        if not self._attached or commit is None or not commit.pinned:
+        if commit is None or not commit.pinned:
             return None
         keys = list(keys)
         for key in keys:
@@ -554,7 +559,7 @@ class KVPooldClient:
                 self._forget_store(req_id)
                 if isinstance(reply, StoreSpec):
                     if reply.keys_to_store:
-                        self._hands_out[store.submission.call_id] = set(reply.keys_to_store)
+                        self._hands_out[store.submission.call_id] = (req_id, set(reply.keys_to_store))
                     added = [key for key in keys if key not in store.candidates]
                     return StorePlan(
                         keys_to_store=reply.keys_to_store,
@@ -604,7 +609,7 @@ class KVPooldClient:
         if isinstance(reply, StoreSpec):
             # A plan that stores nothing is never completed, so it is not kept.
             if reply.keys_to_store:
-                self._hands_out[reply.call_id] = set(reply.keys_to_store)
+                self._hands_out[reply.call_id] = (req_id, set(reply.keys_to_store))
             return StorePlan(
                 keys_to_store=reply.keys_to_store, chunk_ids=reply.chunk_ids, keys_to_retry=reply.keys_to_retry
             )
@@ -622,19 +627,21 @@ class KVPooldClient:
             return
         sent: list[CompletedTransfer] = []
         for req_id, transfer in transfers:
-            call_id = self._finish_store(transfer.keys) if transfer.store else self._loading.pop(req_id, None)
+            call_id = self._finish_store(req_id, transfer.keys) if transfer.store else self._loading.pop(req_id, None)
             sent.append(msgspec.structs.replace(transfer, call_id=call_id))
         self._session.notify(CompleteTransfers(transfers=sent))
 
-    def _finish_store(self, keys: list[OffloadKey]) -> int | None:
-        """Find the store whose plan holds ``keys``, remove those keys from it, and
-        return its call id. None if no plan holds them.
+    def _finish_store(self, req_id: str, keys: list[OffloadKey]) -> int | None:
+        """Find the request's store whose plan holds ``keys``, remove those keys from
+        it, and return its call id. None if no plan of the request holds them.
 
-        Stores are matched by key, not by request, because a request can have
-        several stores in progress. If two plans hold the same key, the older one
-        is taken."""
-        for call_id, held in self._hands_out.items():
-            if held.issuperset(keys):
+        Stores are matched by request and key, not by request alone, because a
+        request can have several stores in progress. If two of its plans hold the
+        same key, the older one is taken. The request keeps a completion that
+        vLLM reports after a re-attach, for a copy started before it, from
+        finishing another request's store of the same key."""
+        for call_id, (owner, held) in self._hands_out.items():
+            if owner == req_id and held.issuperset(keys):
                 held.difference_update(keys)
                 if not held:
                     del self._hands_out[call_id]

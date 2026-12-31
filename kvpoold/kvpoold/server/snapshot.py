@@ -15,7 +15,8 @@
 """The snapshot: the pool's records at a clean stop, kept beside the region's files.
 
 The server saves it when it stops after a drain (``Snapshot.save``), and reads
-it once at the next start (``Snapshot.load`` then ``Snapshot.remove``). The
+it once at the next start (``Snapshot.load`` then ``Snapshot.remove``, which
+fails the start if the file stays). The
 region it describes is kept only if the snapshot checks out
 (``Snapshot.check_region``) and the pool restores it (``Pool.restore``);
 otherwise the next start is empty, with a new region.
@@ -60,6 +61,11 @@ the region's segment split and the manager's records are vLLM internals."""
 
 class SnapshotRefused(Exception):
     """The snapshot cannot be used; the message says why."""
+
+
+class SnapshotNotRemoved(Exception):
+    """The snapshot file was read but cannot be deleted, so the start must not go
+    on: a later start would restore it."""
 
 
 class ARCState(msgspec.Struct, frozen=True):
@@ -158,16 +164,27 @@ class Snapshot(msgspec.Struct, frozen=True):
     @staticmethod
     def remove(region_dir: str) -> None:
         """Delete the snapshot file, if there is one, and the temporary file a save
-        that failed partway left. A file that cannot be deleted, for example
-        another uid's in ``/dev/shm``, is logged and left; the start goes on."""
+        that failed partway left.
+
+        Raises ``SnapshotNotRemoved`` when the snapshot file is there and cannot be
+        deleted, for example another uid's in ``/dev/shm``: a later start would
+        restore it, although this instance may have written over its chunks. A
+        temporary file that cannot be deleted is only logged: no start reads it.
+        """
         path = os.path.join(region_dir, SNAPSHOT_FILE_NAME)
-        for name in (path, _temporary_path(path)):
-            try:
-                os.unlink(name)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                logger.warning("Could not remove %s", name, exc_info=True)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            raise SnapshotNotRemoved(f"Could not remove {path}; remove it before starting the server") from e
+        temporary = _temporary_path(path)
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Could not remove %s", temporary, exc_info=True)
 
     def save(self, region_dir: str) -> None:
         """Write the snapshot to a temporary file and rename it over the previous

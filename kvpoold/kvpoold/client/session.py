@@ -163,7 +163,9 @@ class Session:
         settled: dict[int, FromServer | None] = dict(self._replies)
         self._replies.clear()
         for call_id in settled:
-            del self._deadlines[call_id]
+            # A Draining is kept even for a call that has no deadline: a blocking
+            # call that timed out before it arrived.
+            self._deadlines.pop(call_id, None)
         now = time.monotonic()
         while self._deadlines:
             call_id, deadline = next(iter(self._deadlines.items()))

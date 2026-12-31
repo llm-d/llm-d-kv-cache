@@ -26,7 +26,7 @@ from kvpoold.api.v1 import CompletedTransfer, PrepareStore, StoreSpec
 from kvpoold.client import KVPooldClient
 from kvpoold.server.pool import Pool
 from kvpoold.server.region import REGION_FILE_NAME
-from kvpoold.server.snapshot import SNAPSHOT_FILE_NAME, Snapshot
+from kvpoold.server.snapshot import SNAPSHOT_FILE_NAME, Snapshot, SnapshotNotRemoved
 
 from .conftest import POOL_CHUNKS
 from .fake_engine import KV_BYTES_PER_CHUNK, key
@@ -317,18 +317,36 @@ def test_a_save_that_fails_is_logged_and_leaves_no_snapshot(start_tier, processe
     assert again.server.region.region_id != region.region_id
 
 
-def test_a_snapshot_that_cannot_be_removed_does_not_stop_the_start(start_tier, processes, monkeypatch, caplog):
-    """In /dev/shm (sticky), another uid's snapshot cannot be unlinked; the read
-    has already happened, so the start goes on and logs the failure."""
+def test_a_snapshot_that_cannot_be_removed_fails_the_start(start_tier, processes, monkeypatch):
+    """In /dev/shm (sticky), another uid's snapshot cannot be unlinked. Restoring it
+    anyway would let a later start restore it again, after this instance wrote
+    other KV into its chunks, so the start fails instead."""
     tier = start_tier()
     store(attach_scheduler(processes, tier.address, "engine-a", with_worker=True), "r1", [0])
-    region = tier.server.region
     tier.stop()
 
     def denied(*args, **kwargs):
         raise PermissionError("another uid's file")
 
     monkeypatch.setattr("kvpoold.server.snapshot.os.unlink", denied)
+    with pytest.raises(SnapshotNotRemoved):
+        start_tier()
+
+
+def test_a_temporary_file_that_cannot_be_removed_does_not_stop_the_start(start_tier, processes, monkeypatch, caplog):
+    """No start reads the temporary file, so failing to delete it is only logged."""
+    tier = start_tier()
+    store(attach_scheduler(processes, tier.address, "engine-a", with_worker=True), "r1", [0])
+    region = tier.server.region
+    tier.stop()
+    real_unlink = os.unlink
+
+    def denied_for_temporary(name, *args, **kwargs):
+        if name != os.path.join(tier.server.config.region_dir, SNAPSHOT_FILE_NAME):
+            raise PermissionError("another uid's file")
+        real_unlink(name, *args, **kwargs)
+
+    monkeypatch.setattr("kvpoold.server.snapshot.os.unlink", denied_for_temporary)
     caplog.clear()
     again = start_tier()
     assert again.server.region.region_id == region.region_id, "the snapshot still restored"
@@ -342,7 +360,7 @@ def test_an_unreadable_snapshot_starts_a_new_region(start_tier, processes):
     tier.stop()
     path = os.path.join(tier.server.config.region_dir, SNAPSHOT_FILE_NAME)
     os.unlink(path)
-    os.mkdir(path)  # a directory in the snapshot's place: opening it fails
+    os.symlink(tier.server.config.region_dir, path)  # opening it fails; unlinking removes the link
 
     again = start_tier()
     assert again.server.region.region_id != region.region_id

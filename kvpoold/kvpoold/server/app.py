@@ -164,7 +164,8 @@ class KVPooldServer:
     def _try_restore(self) -> _Start | None:
         """Restore the pool and region of a clean stop's snapshot. Returns None when
         there is no snapshot or it is refused. The snapshot is read once: its file
-        is removed whatever the outcome."""
+        is removed whatever the outcome, and the start fails with
+        ``SnapshotNotRemoved`` if it cannot be."""
         snapshot = Snapshot.load(self.config.region_dir)
         Snapshot.remove(self.config.region_dir)
         if snapshot is None:

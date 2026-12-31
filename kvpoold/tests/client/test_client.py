@@ -545,6 +545,34 @@ def test_a_stores_completion_names_the_store_that_reserved_its_chunks(server, sc
     assert [transfer.call_id for transfer in notice.transfers] == [reserved.call_id]
 
 
+def test_a_stores_completion_names_its_own_requests_store_of_the_key(server, scheduler):
+    """Two requests' plans can hold the same key, as when an old request's copy
+    completes after a re-attach. Each completion finishes its own request's store,
+    not the oldest plan holding the key."""
+    scheduler.prepare_store("req-1", [KEY_A], [0], [0], "on_compute")
+    scheduler.prepare_store("req-2", [KEY_A], [0], [0], "on_compute")
+    first, second = server.of_type(PrepareStore)
+    scheduler.complete_transfers([("req-2", CompletedTransfer(keys=[KEY_A], store=True, success=True))])
+    scheduler.complete_transfers([("req-3", CompletedTransfer(keys=[KEY_A], store=True, success=True))])
+    scheduler.complete_transfers([("req-1", CompletedTransfer(keys=[KEY_A], store=True, success=True))])
+    notices = server.of_type(CompleteTransfers)
+    assert [n.transfers[0].call_id for n in notices] == [second.call_id, None, first.call_id]
+
+
+def test_a_deferred_load_of_a_reclaimed_commit_fails(server, scheduler):
+    """A Reclaim that arrives between the commit and a deferred load releases the
+    commit, so the load fails instead of reading chunks the server may reuse."""
+    pin(scheduler, "req-1", [KEY_A])
+    [commit] = server.sent(CommitHits)
+    server.start(Reclaim(call_id=commit.call_id))
+    roundtrip(scheduler)  # the Reclaim is waiting in the session, not answered yet
+    assert server.sent(Release) == []
+    assert scheduler.prepare_load("req-1", [KEY_A], [None]) is None
+    roundtrip(scheduler)  # the Release notice has reached the server
+    assert [r.call_id for r in server.sent(Release)] == [commit.call_id]
+    assert server.sent(PrepareLoad) == []
+
+
 def test_a_pinned_commit_not_loaded_yet_outlives_its_step_while_its_request_is_live(server, scheduler):
     # vLLM may load in a later step, as with a deferred async load, and names the
     # request whose plan stays live.
@@ -991,6 +1019,18 @@ def test_a_draining_reply_detaches_the_client(server, scheduler):
     roundtrip(scheduler)  # the draining reply arrives while this one waits
     assert not scheduler.commit_hits("r2", [KEY_A])
     assert not scheduler.attached
+
+
+def test_a_late_draining_reply_to_a_timed_out_call_is_taken(server, scheduler):
+    """A blocking call that timed out has no deadline, but the Draining that answers
+    it late is still handed out, so the client can detach."""
+    server.handler = lambda m: None if isinstance(m, CommitHits) else serve_everything(m)
+    call_id, reply = scheduler._session.call(CommitHits, timeout_ms=20, req_id="r1", keys=[KEY_A])
+    assert reply is None
+    server.handler = serve_everything
+    server.start(Draining(call_id=call_id))
+    roundtrip(scheduler)  # the Draining arrives while this one waits
+    assert scheduler._session.take_replies() == {call_id: Draining(call_id=call_id)}
 
 
 def test_a_probe_is_discarded(server, scheduler):
