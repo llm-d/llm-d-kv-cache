@@ -18,6 +18,7 @@ with what the test's handler returns and records every message it gets."""
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 
 import msgspec
@@ -103,6 +104,9 @@ class FakeServer:
             raise
         self._decoder = msgspec.msgpack.Decoder(ToServer)
         self._encoder = msgspec.msgpack.Encoder()
+        self._to_send: deque[tuple[bytes, FromServer]] = deque()
+        """Messages for the _serve thread to send: the router belongs to that thread
+        alone, and ZMQ sockets are not shared across threads."""
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -110,6 +114,7 @@ class FakeServer:
     def _serve(self) -> None:
         while not self._stop.is_set():
             if not self._router.poll(1, zmq.POLLIN):
+                self._flush()
                 continue
             identity, _, payload = self._router.recv_multipart()
             self._peer = identity
@@ -117,13 +122,23 @@ class FakeServer:
             self.received.append(message)
             if isinstance(message, Request):
                 reply = self.handler(message)
+                # What start() queued while the handler ran goes ahead of the reply:
+                # a handler that calls start() sends it before answering the request.
+                self._flush()
                 if reply is not None:
                     self._router.send_multipart([identity, b"", self._encoder.encode(reply)])
+            self._flush()
+
+    def _flush(self) -> None:
+        """Send the messages ``start`` queued, on this, the router's own thread."""
+        while self._to_send:
+            identity, message = self._to_send.popleft()
+            self._router.send_multipart([identity, b"", self._encoder.encode(message)])
 
     def start(self, message: FromServer) -> None:
         """Send a message the server starts, rather than one replying to a request."""
         assert self._peer is not None, "the client has sent nothing yet"
-        self._router.send_multipart([self._peer, b"", self._encoder.encode(message)])
+        self._to_send.append((self._peer, message))
 
     def sent(self, message_type: type) -> list:
         """The messages of ``message_type`` received so far."""
@@ -1009,6 +1024,20 @@ def test_a_reclaim_of_a_commit_the_engine_never_loaded_is_released(server, sched
     assert server.sent(Release) == [released[0]], "and it is not released a second time"
 
 
+def test_a_reclaim_of_a_call_the_client_does_not_know_is_released(server, scheduler):
+    """A call the client gave up on, or never made: the server holds something the
+    client can no longer name, so the client releases it."""
+    scheduler.lookup("r1", KEY_A)  # the client has sent something, so the server can reach it
+    server.start(Reclaim(call_id=999_999))
+    for _ in range(200):
+        scheduler.lookup("r2", KEY_B)
+        released = server.sent(Release)
+        if released:
+            break
+    assert [r.call_id for r in released] == [999_999]
+    assert scheduler.attached
+
+
 def test_a_reclaim_of_a_commit_the_engine_is_loading_is_left_alone(server, scheduler):
     """A commit the engine already handed to a copy keeps its pins: the copy reads
     the chunk, and its completion frees them."""
@@ -1497,7 +1526,7 @@ def test_reattach_attempts_come_one_interval_apart_and_log_at_debug(
     assert 2 <= attaches <= 7, f"{attaches} attaches in {steps} steps"
     # Only detaches warn; a failed attempt logs at debug.
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    assert warnings and all("does not know this engine, or is gone" in w for w in warnings), warnings
+    assert warnings and not any("attach" in w for w in warnings), warnings
     client.close()
 
 
